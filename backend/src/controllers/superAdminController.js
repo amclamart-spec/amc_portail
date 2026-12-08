@@ -288,7 +288,12 @@ async function mergeAccounts(req, res) {
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: error.message });
     console.error('Erreur mergeAccounts (super-admin):', error);
-    return res.status(500).json({ error: 'Erreur serveur' });
+    // Réservé au Super Admin : la cause technique est affichée pour pouvoir la diagnostiquer.
+    // La fusion se fait en une seule transaction : en cas d'erreur, rien n'a été modifié.
+    const detail = String(error.message || '').split('\n').map((line) => line.trim()).filter(Boolean).pop() || 'erreur inconnue';
+    return res.status(500).json({
+      error: `Fusion annulée, aucun compte modifié. Cause : ${error.code ? `[${error.code}] ` : ''}${detail.slice(0, 300)}`,
+    });
   }
 }
 

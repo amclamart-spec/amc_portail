@@ -296,7 +296,7 @@ async function mergeFamilyAccounts(params) {
 
     // Compte vidé : sa fiche famille (sans membres) part en cascade.
     await tx.user.delete({ where: { id: secondary.id } });
-  }, { timeout: 60000 });
+  }, { maxWait: 15000, timeout: 120000 });
 
   // Pas de table de journal d'activité en base : trace dans les logs serveur.
   console.info('[SUPER_ADMIN] Comptes famille fusionnés', {
