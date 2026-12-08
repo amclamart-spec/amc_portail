@@ -78,7 +78,17 @@ function configurePassport() {
             return done(null, linkedUser, { linked: true });
           }
 
-          // 3) Création automatique utilisateur Google
+          // 3) Email secondaire d'une famille (ex. compte absorbé lors d'une fusion) :
+          // connexion au compte de cette famille plutôt que création d'un nouveau compte.
+          const familyBySecondaryEmail = await prisma.family.findFirst({
+            where: { emailSecondary: { equals: email, mode: 'insensitive' } },
+            select: { user: true },
+          });
+          if (familyBySecondaryEmail?.user) {
+            return done(null, familyBySecondaryEmail.user);
+          }
+
+          // 4) Création automatique utilisateur Google
           const fallbackName = splitDisplayName(profile.displayName);
           const createdUser = await prisma.user.create({
             data: {
