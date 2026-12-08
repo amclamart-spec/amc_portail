@@ -206,4 +206,4 @@ async function deleteUserCompletely({ userId, actorId, confirmEmail }) {
   return { deleted: true };
 }
 
-module.exports = { getDeletionImpact, deleteUserCompletely };
+module.exports = { getDeletionImpact, deleteUserCompletely, findBlockers };
