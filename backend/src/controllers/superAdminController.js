@@ -4,6 +4,7 @@ const { PrismaClient } = require('@prisma/client');
 const { applyNameCasing } = require('../lib/prismaNameMiddleware');
 const { sendAccountInvitationEmail } = require('../services/emailService');
 const { getDeletionImpact, deleteUserCompletely } = require('../services/userDeletionService');
+const { getMergePreview, mergeFamilyAccounts } = require('../services/accountMergeService');
 
 const prisma = applyNameCasing(new PrismaClient());
 
@@ -260,8 +261,41 @@ async function deleteUser(req, res) {
   }
 }
 
+// GET /api/super-admin/users/merge-preview?primaryUserId=&secondaryUserId= — aperçu de
+// la fusion de deux comptes Famille, affiché avant confirmation
+async function getAccountMergePreview(req, res) {
+  try {
+    const preview = await getMergePreview({
+      primaryUserId: req.query.primaryUserId,
+      secondaryUserId: req.query.secondaryUserId,
+      actorId: req.user.id,
+    });
+    return res.json(preview);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error('Erreur getAccountMergePreview (super-admin):', error);
+    return res.status(500).json({ error: 'Erreur serveur' });
+  }
+}
+
+// POST /api/super-admin/users/merge — fusionne le compte secondaire dans le principal ;
+// exige de ressaisir l'email du compte absorbé (body.confirmEmail)
+async function mergeAccounts(req, res) {
+  try {
+    const { primaryUserId, secondaryUserId, confirmEmail } = req.body || {};
+    const result = await mergeFamilyAccounts({ primaryUserId, secondaryUserId, confirmEmail, actorId: req.user.id });
+    return res.json(result);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error('Erreur mergeAccounts (super-admin):', error);
+    return res.status(500).json({ error: 'Erreur serveur' });
+  }
+}
+
 module.exports = {
   VALID_ROLES,
+  getAccountMergePreview,
+  mergeAccounts,
   getUserDeletionImpact,
   deleteUser,
   getAllUsers,

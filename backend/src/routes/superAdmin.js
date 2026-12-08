@@ -3,6 +3,7 @@ const { authenticate, authorize } = require('../middleware/auth');
 const { getPendingUsers, approveUser, rejectUser } = require('../controllers/adminController');
 const {
   getAllUsers, createUser, updateUserRoles, toggleUserActive, resetUserPassword, getUserDeletionImpact, deleteUser,
+  getAccountMergePreview, mergeAccounts,
 } = require('../controllers/superAdminController');
 
 const router = Router();
@@ -10,6 +11,9 @@ router.use(authenticate, authorize('SUPER_ADMIN'));
 
 // Liste complète des utilisateurs, quel que soit le rôle
 router.get('/users', getAllUsers);
+// Fusion de deux comptes Famille (déclarée avant /users/:id)
+router.get('/users/merge-preview', getAccountMergePreview);
+router.post('/users/merge', mergeAccounts);
 router.post('/users', createUser);
 router.put('/users/:id/roles', updateUserRoles);
 router.put('/users/:id/active', toggleUserActive);
