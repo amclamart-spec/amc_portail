@@ -131,11 +131,17 @@ function Avatar({ name, size = 28 }) {
   );
 }
 
+// Les notes arrivent stockées sur 10 ; `max` est le barème d'affichage (10 ou 20,
+// paramétré par l'administration). Les couleurs restent calculées sur 10.
+function scaleGrade(grade, max = 10) {
+  return Math.round(((Number(grade) * max) / 10) * 100) / 100;
+}
+
 function NoteCircle({ grade, max = 10, size = 42 }) {
-  const color = gradeColor(grade, max);
+  const color = gradeColor(grade);
   return (
-    <div style={{ width: size, height: size, borderRadius: '50%', border: `2.5px solid ${color}`, background: gradeBg(grade, max), display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-      <span style={{ fontSize: Math.round(size * 0.29), fontWeight: 800, color, lineHeight: 1 }}>{grade != null ? grade : '—'}</span>
+    <div style={{ width: size, height: size, borderRadius: '50%', border: `2.5px solid ${color}`, background: gradeBg(grade), display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+      <span style={{ fontSize: Math.round(size * 0.29), fontWeight: 800, color, lineHeight: 1 }}>{grade != null ? scaleGrade(grade, max) : '—'}</span>
       <span style={{ fontSize: 8, color: '#6B7280', lineHeight: 1 }}>/{max}</span>
     </div>
   );
@@ -161,6 +167,14 @@ const TABS = [
 ];
 
 const MAX_JUSTIFICATION_DOCUMENTS = 5;
+// Même limite que le serveur (familyPedagogyService) ; l'envoi groupé reste sous la
+// limite de taille des requêtes de l'API (20 Mo, base64 compris).
+const MAX_JUSTIFICATION_DOCUMENT_BYTES = 10 * 1024 * 1024;
+const MAX_JUSTIFICATION_TOTAL_BYTES = 14 * 1024 * 1024;
+const JUSTIFICATION_ACCEPT = 'application/pdf,image/*,.pdf,.jpg,.jpeg,.png,.heic,.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+// Une photo de téléphone (3 à 8 Mo) est réduite avant l'envoi : lisible et bien plus légère.
+const PHOTO_MAX_SIDE = 1800;
+const PHOTO_COMPRESS_ABOVE_BYTES = 1.5 * 1024 * 1024;
 
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
@@ -169,6 +183,73 @@ function fileToBase64(file) {
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+}
+
+// Photo JPEG/PNG/WebP réduite via un canvas ; null si le navigateur ne sait pas la
+// décoder, le fichier d'origine est alors envoyé tel quel.
+function compressPhoto(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, PHOTO_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      resolve(dataUrl.startsWith('data:image/jpeg') ? dataUrl : null);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+    img.src = url;
+  });
+}
+
+function dataUrlBytes(dataUrl) {
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  return Math.floor((base64.length * 3) / 4);
+}
+
+// Prépare un justificatif choisi par la famille : { fileName, base64, size }, ou une erreur lisible.
+async function readJustificationFile(file) {
+  let base64 = null;
+  let fileName = file.name || 'justificatif';
+  if (/^image\/(jpeg|png|webp)$/i.test(file.type) && file.size > PHOTO_COMPRESS_ABOVE_BYTES) {
+    base64 = await compressPhoto(file);
+    if (base64) fileName = `${fileName.replace(/\.[^.]+$/, '')}.jpg`;
+  }
+  if (!base64) {
+    if (file.size > MAX_JUSTIFICATION_DOCUMENT_BYTES) {
+      throw new Error(`« ${file.name} » dépasse 10 Mo (${(file.size / 1024 / 1024).toFixed(1)} Mo)`);
+    }
+    base64 = await fileToBase64(file);
+  }
+  return { fileName, base64, size: dataUrlBytes(base64) };
+}
+
+// Lit les fichiers sélectionnés en respectant le nombre et la taille totale autorisés.
+async function readJustificationFiles(selected, pendingFiles, existingCount) {
+  if (existingCount + pendingFiles.length + selected.length > MAX_JUSTIFICATION_DOCUMENTS) {
+    throw new Error(`Vous ne pouvez pas joindre plus de ${MAX_JUSTIFICATION_DOCUMENTS} documents`);
+  }
+  const added = [];
+  for (const file of selected) {
+    added.push(await readJustificationFile(file));
+  }
+  const total = [...pendingFiles, ...added].reduce((sum, f) => sum + (f.size || 0), 0);
+  if (total > MAX_JUSTIFICATION_TOTAL_BYTES) {
+    throw new Error('Documents trop volumineux au total (14 Mo maximum) : retirez-en un ou envoyez-les en plusieurs fois');
+  }
+  return added;
+}
+
+function formatFileSize(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} Mo` : `${Math.max(1, Math.round(bytes / 1024))} Ko`;
+}
+
+function toJustificationPayload(pendingFiles) {
+  return pendingFiles.map(({ fileName, base64 }) => ({ fileName, base64 }));
 }
 
 /* ─── AbsenceCard ───────────────────────────────────────────────────────────── */
@@ -188,7 +269,8 @@ function AbsenceCard({ absence, onJustified }) {
   const [comment, setComment] = useState('');
   const [reason, setReason]   = useState('');
   const [saving, setSaving]   = useState(false);
-  const [pendingFiles, setPendingFiles] = useState([]); // [{ fileName, base64 }]
+  const [pendingFiles, setPendingFiles] = useState([]); // [{ fileName, base64, size }]
+  const [readingFiles, setReadingFiles] = useState(false);
   const [deletingDocId, setDeletingDocId] = useState(null);
 
   const documents = absence.justificationDocuments || [];
@@ -206,18 +288,14 @@ function AbsenceCard({ absence, onJustified }) {
     const selected = Array.from(event.target.files || []);
     event.target.value = '';
     if (selected.length === 0) return;
-    if (documents.length + pendingFiles.length + selected.length > MAX_JUSTIFICATION_DOCUMENTS) {
-      toast.error(`Vous ne pouvez pas joindre plus de ${MAX_JUSTIFICATION_DOCUMENTS} documents`);
-      return;
-    }
+    setReadingFiles(true);
     try {
-      const encoded = await Promise.all(selected.map(async (file) => ({
-        fileName: file.name,
-        base64: await fileToBase64(file),
-      })));
-      setPendingFiles((prev) => [...prev, ...encoded]);
-    } catch {
-      toast.error('Impossible de lire un des fichiers sélectionnés');
+      const added = await readJustificationFiles(selected, pendingFiles, documents.length);
+      setPendingFiles((prev) => [...prev, ...added]);
+    } catch (error) {
+      toast.error(error?.message || 'Impossible de lire un des fichiers sélectionnés');
+    } finally {
+      setReadingFiles(false);
     }
   };
 
@@ -244,7 +322,7 @@ function AbsenceCard({ absence, onJustified }) {
     if (documentRequired && !hasDocument) { toast.error('Un document justificatif est requis pour ce motif'); return; }
     setSaving(true);
     try {
-      const { data } = await api.post(`/family/pedagogy/absences/${absence.id}/justify`, { comment, reason, documents: pendingFiles });
+      const { data } = await api.post(`/family/pedagogy/absences/${absence.id}/justify`, { comment, reason, documents: toJustificationPayload(pendingFiles) });
       toast.success(data?.justificationStatus === 'VALIDATED'
         ? 'Absence justifiée automatiquement ✓'
         : 'Justificatif envoyé — en attente de validation');
@@ -373,10 +451,14 @@ function AbsenceCard({ absence, onJustified }) {
           <input
             type="file"
             multiple
-            accept=".pdf,.jpg,.jpeg,.png,.doc,.docx"
+            accept={JUSTIFICATION_ACCEPT}
             onChange={handleFilesSelected}
+            disabled={readingFiles || saving}
             style={{ marginBottom: 8, fontSize: 13 }}
           />
+          <div style={{ marginBottom: 8, fontSize: 12, color: '#6B7280' }}>
+            {readingFiles ? 'Préparation des documents…' : `PDF, photo ou Word : ${MAX_JUSTIFICATION_DOCUMENTS} documents maximum, 10 Mo chacun`}
+          </div>
           {documentRequired && !hasDocument && (
             <div style={{ marginBottom: 8, fontSize: 12, color: '#DC2626' }}>
               {absence.justificationStatus === 'REJECTED'
@@ -389,7 +471,7 @@ function AbsenceCard({ absence, onJustified }) {
               {pendingFiles.map((file, index) => (
                 <div key={`${file.fileName}-${index}`} style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#F8FAFC', border: '1px solid var(--amc-border)', borderRadius: 8, padding: '4px 8px' }}>
                   <span style={{ fontSize: 12, color: 'var(--amc-text)', maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    📎 {file.fileName}
+                    📎 {file.fileName} ({formatFileSize(file.size)})
                   </span>
                   <button
                     type="button"
@@ -406,7 +488,7 @@ function AbsenceCard({ absence, onJustified }) {
 
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="btn btn-outline btn-sm" onClick={() => setOpen(false)}>Annuler</button>
-            <button type="button" className="btn btn-primary btn-sm" onClick={handleSubmit} disabled={saving || !comment.trim() || !reason || (documentRequired && !hasDocument)}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={handleSubmit} disabled={saving || readingFiles || !comment.trim() || !reason || (documentRequired && !hasDocument)}>
               {saving ? 'Envoi…' : 'Envoyer'}
             </button>
           </div>
@@ -424,6 +506,7 @@ function DeclareAbsenceForm({ student, onDeclared }) {
   const [reason, setReason]       = useState('');
   const [comment, setComment]     = useState('');
   const [pendingFiles, setPendingFiles] = useState([]);
+  const [readingFiles, setReadingFiles] = useState(false);
   const [saving, setSaving]       = useState(false);
 
   const enrollments = student?.enrollments || [];
@@ -438,18 +521,14 @@ function DeclareAbsenceForm({ student, onDeclared }) {
     const selected = Array.from(event.target.files || []);
     event.target.value = '';
     if (selected.length === 0) return;
-    if (pendingFiles.length + selected.length > MAX_JUSTIFICATION_DOCUMENTS) {
-      toast.error(`Vous ne pouvez pas joindre plus de ${MAX_JUSTIFICATION_DOCUMENTS} documents`);
-      return;
-    }
+    setReadingFiles(true);
     try {
-      const encoded = await Promise.all(selected.map(async (file) => ({
-        fileName: file.name,
-        base64: await fileToBase64(file),
-      })));
-      setPendingFiles((prev) => [...prev, ...encoded]);
-    } catch {
-      toast.error('Impossible de lire un des fichiers sélectionnés');
+      const added = await readJustificationFiles(selected, pendingFiles, 0);
+      setPendingFiles((prev) => [...prev, ...added]);
+    } catch (error) {
+      toast.error(error?.message || 'Impossible de lire un des fichiers sélectionnés');
+    } finally {
+      setReadingFiles(false);
     }
   };
 
@@ -479,7 +558,7 @@ function DeclareAbsenceForm({ student, onDeclared }) {
         date,
         reason,
         comment,
-        documents: pendingFiles,
+        documents: toJustificationPayload(pendingFiles),
       });
       toast.success('Absence déclarée — le professeur en sera informé');
       resetForm();
@@ -539,10 +618,14 @@ function DeclareAbsenceForm({ student, onDeclared }) {
           <input
             type="file"
             multiple
-            accept=".pdf,.jpg,.jpeg,.png,.doc,.docx"
+            accept={JUSTIFICATION_ACCEPT}
             onChange={handleFilesSelected}
+            disabled={readingFiles || saving}
             style={{ marginBottom: 8, fontSize: 13 }}
           />
+          <div style={{ marginBottom: 8, fontSize: 12, color: '#6B7280' }}>
+            {readingFiles ? 'Préparation des documents…' : `PDF, photo ou Word : ${MAX_JUSTIFICATION_DOCUMENTS} documents maximum, 10 Mo chacun`}
+          </div>
           {missingDocument && (
             <div style={{ marginBottom: 8, fontSize: 12, color: '#DC2626' }}>
               Pour le pôle Coran, un document justificatif (certificat médical, justificatif de voyage…) est obligatoire pour le motif « {reason === 'MALADE' ? 'Malade' : 'Voyage'} ».
@@ -553,7 +636,7 @@ function DeclareAbsenceForm({ student, onDeclared }) {
               {pendingFiles.map((file, index) => (
                 <div key={`${file.fileName}-${index}`} style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#F8FAFC', border: '1px solid var(--amc-border)', borderRadius: 8, padding: '4px 8px' }}>
                   <span style={{ fontSize: 12, color: 'var(--amc-text)', maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    📎 {file.fileName}
+                    📎 {file.fileName} ({formatFileSize(file.size)})
                   </span>
                   <button
                     type="button"
@@ -570,7 +653,7 @@ function DeclareAbsenceForm({ student, onDeclared }) {
 
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" className="btn btn-outline btn-sm" onClick={() => { setOpen(false); resetForm(); }}>Annuler</button>
-            <button type="button" className="btn btn-primary btn-sm" onClick={handleSubmit} disabled={saving || !classId || !date || !comment.trim() || !reason || missingDocument}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={handleSubmit} disabled={saving || readingFiles || !classId || !date || !comment.trim() || !reason || missingDocument}>
               {saving ? 'Envoi…' : 'Déclarer l\'absence'}
             </button>
           </div>
@@ -667,6 +750,8 @@ export default function FamilyPedagogy() {
   const avgGrade         = validGrades.length > 0
     ? (validGrades.reduce((s, n) => s + Number(n.grade), 0) / validGrades.length).toFixed(1)
     : null;
+  // Moyenne générale affichée dans le barème commun des classes, sur 10 s'ils diffèrent.
+  const avgScale = new Set(validGrades.map((n) => n.classMaxGrade || 10)).size === 1 ? (validGrades[0].classMaxGrade || 10) : 10;
   const recentNotes      = [...notes].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 4);
   const recentHomeworks  = [...homeworks].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 3);
   const notesByMatiere   = notes.reduce((acc, n) => {
@@ -679,7 +764,7 @@ export default function FamilyPedagogy() {
     .map(([course, courseNotes]) => {
       const valid = courseNotes.filter((n) => n.grade != null);
       const avg = valid.length > 0 ? valid.reduce((s, n) => s + Number(n.grade), 0) / valid.length : null;
-      return { course, avg };
+      return { course, avg, max: courseNotes[0]?.classMaxGrade || 10 };
     })
     .filter((c) => c.avg != null);
   const pendingCount = absences.filter((a) => a.justificationStatus === 'PENDING').length;
@@ -802,7 +887,7 @@ export default function FamilyPedagogy() {
                     <div key={c.course} className="stat-card" style={{ cursor: 'pointer' }} onClick={() => setTab('notes')}>
                       <div className="stat-icon warning">⭐</div>
                       <div className="stat-info">
-                        <h4 style={{ color: gradeColor(c.avg) }}>{c.avg.toFixed(1)}/10</h4>
+                        <h4 style={{ color: gradeColor(c.avg) }}>{scaleGrade(c.avg, c.max).toFixed(1)}/{c.max}</h4>
                         <p>{c.course}</p>
                       </div>
                     </div>
@@ -843,7 +928,7 @@ export default function FamilyPedagogy() {
                       <div className="sp-sec-body">
                         {recentNotes.map((n) => (
                           <div key={n.id} className="sp-note-row" style={{ background: gradeBg(n.grade) }}>
-                            <NoteCircle grade={n.grade} size={40} />
+                            <NoteCircle grade={n.grade} max={n.maxGrade} size={40} />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ fontWeight: 700, fontSize: 13 }}>{n.lessonTitle || 'Évaluation'}</div>
                               <div style={{ fontSize: 12, color: '#6B7280', marginTop: 1 }}>{n.classLabel} · {fmtDate(n.date)}</div>
@@ -949,7 +1034,7 @@ export default function FamilyPedagogy() {
                   <div className="sp-avg-badge" style={{ background: gradeBg(Number(avgGrade)) }}>
                     <span style={{ fontSize: 12, color: '#6B7280' }}>Moyenne générale</span>
                     <span style={{ fontWeight: 800, fontSize: 17, color: gradeColor(Number(avgGrade)) }}>
-                      {avgGrade}<span style={{ fontSize: 11, fontWeight: 400, color: '#6B7280' }}>/10</span>
+                      {scaleGrade(avgGrade, avgScale).toFixed(1)}<span style={{ fontSize: 11, fontWeight: 400, color: '#6B7280' }}>/{avgScale}</span>
                     </span>
                   </div>
                 )}
@@ -965,6 +1050,7 @@ export default function FamilyPedagogy() {
                     const valid = matiereNotes.filter((n) => n.grade != null);
                     const mAvg  = valid.length > 0 ? valid.reduce((s, n) => s + Number(n.grade), 0) / valid.length : null;
                     const pct   = mAvg != null ? (mAvg / 10) * 100 : 0;
+                    const mMax  = matiereNotes[0]?.classMaxGrade || 10;
                     return (
                       <div key={matiere} className="sp-sec" style={{ marginBottom: 0 }}>
                         <div className="sp-sec-head">
@@ -974,14 +1060,14 @@ export default function FamilyPedagogy() {
                               <div style={{ width: 52, height: 5, background: 'var(--amc-border)', borderRadius: 999, overflow: 'hidden' }}>
                                 <div style={{ width: `${pct}%`, height: '100%', background: gradeColor(mAvg), borderRadius: 999 }} />
                               </div>
-                              <span style={{ fontSize: 12, fontWeight: 700, color: gradeColor(mAvg) }}>{mAvg.toFixed(1)}/10</span>
+                              <span style={{ fontSize: 12, fontWeight: 700, color: gradeColor(mAvg) }}>{scaleGrade(mAvg, mMax).toFixed(1)}/{mMax}</span>
                             </div>
                           )}
                         </div>
                         <div className="sp-sec-body">
                           {[...matiereNotes].sort((a, b) => new Date(b.date) - new Date(a.date)).map((n) => (
                             <div key={n.id} className="sp-note-row" style={{ background: gradeBg(n.grade) }}>
-                              <NoteCircle grade={n.grade} size={42} />
+                              <NoteCircle grade={n.grade} max={n.maxGrade} size={42} />
                               <div style={{ flex: 1, minWidth: 0 }}>
                                 <div style={{ fontWeight: 700, fontSize: 13 }}>{n.lessonTitle || 'Évaluation'}</div>
                                 <div style={{ fontSize: 11, color: '#6B7280', marginTop: 1 }}>{fmtDate(n.date)}</div>

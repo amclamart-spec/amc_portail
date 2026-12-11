@@ -3,10 +3,13 @@ const path = require('path');
 const { PrismaClient } = require('@prisma/client');
 const { randomUUID } = require('crypto');
 const { parseBase64DataUri } = require('../utils/fileUtils');
+const { resolveUploadedFile, sniffMimeType } = require('../utils/fileDownload');
 const { hasHomeworkAttachment } = require('./homeworkService');
+const { getMaxGradeByClassIds } = require('./gradingScaleService');
 
 const prisma = new PrismaClient();
 const MAX_JUSTIFICATION_DOCUMENTS = 5;
+const MAX_JUSTIFICATION_DOCUMENT_BYTES = 10 * 1024 * 1024;
 // Le suivi pédagogique (absences, notes, devoirs) ne doit être visible en espace
 // famille que pour les inscriptions confirmées administrativement — une inscription
 // PENDING n'est pas encore validée et ne doit rien afficher côté famille.
@@ -160,23 +163,47 @@ const DAY_OF_WEEK_INDEX = { DIMANCHE: 0, LUNDI: 1, MARDI: 2, MERCREDI: 3, JEUDI:
 // Justificatif d'absence stocké en base (AbsenceJustificationDocumentFile) et non dans
 // uploads/, perdu à chaque redémarrage en production. fileUrl pointe vers la route
 // authentifiée de téléchargement (/absence-documents/:id).
-async function storeJustificationDocument(evaluationId, doc) {
-  let parsed;
-  try {
-    parsed = parseBase64DataUri(doc.base64);
-  } catch (error) {
-    const err = new Error(`Document « ${doc.fileName || 'sans nom'} » illisible`);
-    err.statusCode = 400;
-    throw err;
-  }
+// Décode et contrôle tous les documents AVANT toute écriture : un fichier illisible
+// ou trop lourd ne doit pas laisser une absence justifiée sans son document.
+function prepareJustificationDocuments(documents) {
+  const list = Array.isArray(documents) ? documents.filter((doc) => doc && doc.base64) : [];
+  return list.map((doc) => {
+    let parsed;
+    try {
+      parsed = parseBase64DataUri(doc.base64);
+    } catch (error) {
+      const err = new Error(`Document « ${doc.fileName || 'sans nom'} » illisible`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (parsed.buffer.length === 0) {
+      const err = new Error(`Document « ${doc.fileName || 'sans nom'} » vide`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (parsed.buffer.length > MAX_JUSTIFICATION_DOCUMENT_BYTES) {
+      const err = new Error(`Document « ${doc.fileName || 'sans nom'} » trop volumineux (10 Mo maximum)`);
+      err.statusCode = 400;
+      throw err;
+    }
+    // Type absent ou générique (fichier choisi depuis un téléphone) : déduit du nom,
+    // sinon du contenu ; l'extension manquante est ajoutée pour que le fichier s'ouvre.
+    const browserMime = parsed.mime !== 'application/octet-stream' ? parsed.mime : sniffMimeType(parsed.buffer);
+    const { fileName, mimeType } = resolveUploadedFile(doc.fileName || 'justificatif', browserMime);
+    const knownMime = browserMime || mimeType;
+    return { fileName, mimeType: knownMime, buffer: parsed.buffer };
+  });
+}
+
+async function storeJustificationDocument(db, evaluationId, doc) {
   const id = randomUUID();
-  await prisma.absenceJustificationDocument.create({
+  await db.absenceJustificationDocument.create({
     data: {
       id,
       evaluationId,
       fileUrl: `/absence-documents/${id}`,
-      fileName: String(doc.fileName || 'justificatif').slice(0, 200),
-      file: { create: { mimeType: parsed.mime, size: parsed.buffer.length, data: parsed.buffer } },
+      fileName: doc.fileName,
+      file: { create: { mimeType: doc.mimeType, size: doc.buffer.length, data: doc.buffer } },
     },
   });
 }
@@ -237,7 +264,7 @@ async function declareAbsence({ familyUserId, studentId, classId, date, reason, 
     throw err;
   }
 
-  const newDocuments = Array.isArray(documents) ? documents.filter((doc) => doc && doc.base64) : [];
+  const newDocuments = prepareJustificationDocuments(documents);
 
   const nextDate = new Date(targetDate);
   nextDate.setDate(nextDate.getDate() + 1);
@@ -300,7 +327,7 @@ async function declareAbsence({ familyUserId, studentId, classId, date, reason, 
   });
 
   for (const doc of newDocuments) {
-    await storeJustificationDocument(evaluation.id, doc);
+    await storeJustificationDocument(prisma, evaluation.id, doc);
   }
 
   return { evaluationId: evaluation.id };
@@ -338,7 +365,7 @@ async function submitFamilyJustification({ familyUserId, evaluationId, comment, 
     throw err;
   }
 
-  const newDocuments = Array.isArray(documents) ? documents.filter((doc) => doc && doc.base64) : [];
+  const newDocuments = prepareJustificationDocuments(documents);
   if (evaluation.justificationDocuments.length + newDocuments.length > MAX_JUSTIFICATION_DOCUMENTS) {
     const err = new Error(`Vous ne pouvez pas joindre plus de ${MAX_JUSTIFICATION_DOCUMENTS} documents`);
     err.statusCode = 400;
@@ -362,17 +389,19 @@ async function submitFamilyJustification({ familyUserId, evaluationId, comment, 
   const previouslyRejected = evaluation.justificationStatus === 'REJECTED';
   const justificationStatus = requiresDocument && totalDocuments > 0 && !previouslyRejected ? 'VALIDATED' : 'PENDING';
 
-  await prisma.$queryRawUnsafe(
-    `UPDATE evaluations SET family_justification = $1, justification_status = $2, absence_reason = $3 WHERE id = $4`,
-    comment.trim(),
-    justificationStatus,
-    reason,
-    evaluationId,
-  );
-
-  for (const doc of newDocuments) {
-    await storeJustificationDocument(evaluationId, doc);
-  }
+  // Statut et documents ensemble : sans document enregistré, l'absence ne passe pas justifiée.
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRawUnsafe(
+      `UPDATE evaluations SET family_justification = $1, justification_status = $2, absence_reason = $3 WHERE id = $4`,
+      comment.trim(),
+      justificationStatus,
+      reason,
+      evaluationId,
+    );
+    for (const doc of newDocuments) {
+      await storeJustificationDocument(tx, evaluationId, doc);
+    }
+  }, { timeout: 60000 });
 
   return { justificationStatus };
 }
@@ -542,13 +571,19 @@ async function fetchStudentNotes({ familyUserId, studentId }) {
     orderBy: [{ lesson: { date: 'desc' } }],
   });
 
+  const classMaxGrades = await getMaxGradeByClassIds(evaluations.map((evaluation) => evaluation.lesson?.classId));
+
   return evaluations.map((evaluation) => ({
     id: evaluation.id,
+    // Note stockée sur 10 ; maxGrade = barème de l'évaluation (10 ou 20) pour
+    // l'affichage, classMaxGrade = barème de la classe pour les moyennes.
     grade: evaluation.grade,
+    maxGrade: evaluation.lesson?.maxGrade || 10,
+    classMaxGrade: classMaxGrades.get(evaluation.lesson?.classId) || 10,
     appreciation: evaluation.appreciation,
     status: evaluation.status,
     date: evaluation.lesson?.date || null,
-    lessonTitle: evaluation.lesson?.title || null,
+    lessonTitle: (evaluation.lesson?.title || '').replace(/^(TRIMESTRE_\d|SEMESTRE_\d|ANNUEL) - /, '') || null,
     classLabel: formatClassLabel(evaluation.lesson?.class),
   }));
 }

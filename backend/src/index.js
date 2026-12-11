@@ -41,7 +41,8 @@ app.use('/api/webhooks/stripe', express.raw({ type: 'application/json' }));
 app.use('/api/payments/webhooks/stripe', express.raw({ type: 'application/json' }));
 app.use('/api/payments/webhooks/gocardless', express.raw({ type: 'application/json' }));
 app.use('/api/webhooks', webhookRoutes);
-app.use(express.json({ limit: '10mb' }));
+// 20 Mo : les pièces jointes (devoirs, documents) arrivent en base64, soit +33 % sur la taille du fichier.
+app.use(express.json({ limit: '20mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
@@ -66,6 +67,9 @@ app.use((req, res) => {
 });
 
 app.use((err, req, res, _next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Fichier trop volumineux' });
+  }
   console.error('Erreur non gérée:', err);
   res.status(500).json({ error: 'Erreur interne du serveur' });
 });

@@ -51,6 +51,7 @@ const navSectionsByRole = {
       title: 'Pédagogie',
       items: [
         { path: '/admin/niveaux', icon: FiSettings, label: 'Pôles et Niveaux' },
+        { path: '/admin/parametrage-notes', icon: FiSettings, label: 'Paramétrage des notes' },
         { path: '/admin/classes', icon: FiBookOpen, label: 'Classes' },
         { path: '/admin/suivi-pedagogique', icon: FiBookOpen, label: 'Suivi pédagogique' },
         { path: '/admin/professeurs', icon: FiUser, label: 'Professeurs' },

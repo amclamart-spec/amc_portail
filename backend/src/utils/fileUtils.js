@@ -15,12 +15,14 @@ function parseBase64DataUri(base64) {
     throw new Error('Fichier encodé en base64 invalide');
   }
 
-  const match = base64.match(/^data:([a-zA-Z0-9+/.-]+\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  // Type parfois vide (« data:;base64,… ») pour un fichier choisi depuis un téléphone,
+  // ou suivi de paramètres (« data:application/pdf;name=x.pdf;base64,… »).
+  const match = base64.match(/^data:([a-zA-Z0-9+/.-]+\/[a-zA-Z0-9.+-]+)?(?:;[^;,]*)*?;base64,(.+)$/s);
   if (!match) {
     throw new Error('Format base64 non pris en charge');
   }
 
-  const mime = match[1];
+  const mime = match[1] || 'application/octet-stream';
   const buffer = Buffer.from(match[2], 'base64');
   return { mime, buffer };
 }
