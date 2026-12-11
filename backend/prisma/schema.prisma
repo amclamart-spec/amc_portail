@@ -129,28 +129,28 @@ enum AccountStatus {
 }
 
 model Family {
-  id                String        @id @default(uuid())
-  userId            String        @unique @map("user_id")
-  familyName        String        @map("family_name")
-  addressLine1      String        @map("address_line1")
-  addressLine2      String?       @map("address_line2")
-  postalCode        String        @map("postal_code")
-  city              String
-  country           String        @default("France")
-  phonePrimary      String        @map("phone_primary")
-  phoneSecondary    String?       @map("phone_secondary")
+  id                         String        @id @default(uuid())
+  userId                     String        @unique @map("user_id")
+  familyName                 String        @map("family_name")
+  addressLine1               String        @map("address_line1")
+  addressLine2               String?       @map("address_line2")
+  postalCode                 String        @map("postal_code")
+  city                       String
+  country                    String        @default("France")
+  phonePrimary               String        @map("phone_primary")
+  phoneSecondary             String?       @map("phone_secondary")
   // Adresse email secondaire (en plus de l'email du compte, "principal") : toutes
   // les notifications automatiques envoyées à la famille (absences, mailing,
   // paiements...) partent aussi vers cette adresse quand elle est renseignée.
-  emailSecondary    String?       @map("email_secondary")
+  emailSecondary             String?       @map("email_secondary")
   // Mot de passe dédié à l'email secondaire (distinct de User.passwordHash, celui
   // de l'email principal) : généré par un admin puis envoyé par email — la connexion
   // avec l'email secondaire est refusée tant qu'aucun mot de passe n'a été défini ici.
-  emailSecondaryPasswordHash String? @map("email_secondary_password_hash")
-  accountStatus     AccountStatus @default(ACTIVE) @map("account_status")
-  notificationPrefs Json?         @default("{\"email\": true, \"sms\": false}") @map("notification_prefs")
-  createdAt         DateTime      @default(now()) @map("created_at")
-  updatedAt         DateTime      @updatedAt @map("updated_at")
+  emailSecondaryPasswordHash String?       @map("email_secondary_password_hash")
+  accountStatus              AccountStatus @default(ACTIVE) @map("account_status")
+  notificationPrefs          Json?         @default("{\"email\": true, \"sms\": false}") @map("notification_prefs")
+  createdAt                  DateTime      @default(now()) @map("created_at")
+  updatedAt                  DateTime      @updatedAt @map("updated_at")
 
   user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   parents            Parent[]
@@ -234,13 +234,13 @@ model LiaisonMessage {
   lastActivityAt     DateTime          @default(now()) @map("last_activity_at")
   createdAt          DateTime          @default(now()) @map("created_at")
 
-  class   Class                @relation(fields: [classId], references: [id], onDelete: Cascade)
-  student Student?             @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  sender  User                 @relation("LiaisonMessageSender", fields: [senderUserId], references: [id], onDelete: Cascade)
-  thread  LiaisonMessage?      @relation("LiaisonThread", fields: [threadId], references: [id], onDelete: Cascade)
-  attachment LiaisonAttachment? @relation(fields: [attachmentId], references: [id], onDelete: SetNull)
-  replies LiaisonMessage[]     @relation("LiaisonThread")
-  reads   LiaisonMessageRead[]
+  class      Class                @relation(fields: [classId], references: [id], onDelete: Cascade)
+  student    Student?             @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  sender     User                 @relation("LiaisonMessageSender", fields: [senderUserId], references: [id], onDelete: Cascade)
+  thread     LiaisonMessage?      @relation("LiaisonThread", fields: [threadId], references: [id], onDelete: Cascade)
+  attachment LiaisonAttachment?   @relation(fields: [attachmentId], references: [id], onDelete: SetNull)
+  replies    LiaisonMessage[]     @relation("LiaisonThread")
+  reads      LiaisonMessageRead[]
 
   @@index([classId, lastActivityAt])
   @@index([studentId])
@@ -585,11 +585,12 @@ model Pole {
   blockNewEnrollments Boolean          @default(false) @map("block_new_enrollments")
   createdAt           DateTime         @default(now()) @map("created_at")
 
-  levels       Level[]
-  classes      Class[]
-  timeSlots    TimeSlot[]
-  teachers     Teacher[]
-  roleRequests UserRole[]
+  levels            Level[]
+  classes           Class[]
+  timeSlots         TimeSlot[]
+  teachers          Teacher[]
+  roleRequests      UserRole[]
+  gradingScaleRules GradingScaleRule[]
 
   @@map("poles")
 }
@@ -606,8 +607,9 @@ model Level {
   cursus      String?  @map("cursus")
   createdAt   DateTime @default(now()) @map("created_at")
 
-  pole    Pole    @relation(fields: [poleId], references: [id], onDelete: Cascade)
-  classes Class[]
+  pole              Pole               @relation(fields: [poleId], references: [id], onDelete: Cascade)
+  classes           Class[]
+  gradingScaleRules GradingScaleRule[]
 
   @@unique([poleId, code])
   @@map("levels")
@@ -663,12 +665,34 @@ model Class {
   bulletinScolaireUploads BulletinScolaireUpload[]
   bulletins               Bulletin[]
   liaisonMessages         LiaisonMessage[]
+  gradingScaleRules       GradingScaleRule[]
 
   @@index([schoolYearId, poleId, levelId])
   @@index([timeSlotId])
   @@index([roomId])
   @@index([teacherId])
   @@map("classes")
+}
+
+// Barème des notes (sur 10 ou sur 20) paramétré par l'administration, pour un pôle,
+// un niveau ou une classe, éventuellement limité à une matière. La règle la plus
+// précise s'applique (classe > niveau > pôle, matière > sans matière), 10 par défaut.
+model GradingScaleRule {
+  id        String   @id @default(uuid())
+  poleId    String   @map("pole_id")
+  levelId   String?  @map("level_id")
+  classId   String?  @map("class_id")
+  subject   String?
+  maxGrade  Int      @map("max_grade")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  pole  Pole   @relation(fields: [poleId], references: [id], onDelete: Cascade)
+  level Level? @relation(fields: [levelId], references: [id], onDelete: Cascade)
+  class Class? @relation(fields: [classId], references: [id], onDelete: Cascade)
+
+  @@index([poleId])
+  @@map("grading_scale_rules")
 }
 
 // Professeurs supplémentaires d'une classe (pôle Coran : une classe peut être
@@ -699,6 +723,9 @@ model Lesson {
   title       String
   description String?
   date        DateTime
+  // Barème de l'évaluation (10 ou 20) — la note est toujours stockée sur 10 dans
+  // Evaluation.grade ; maxGrade sert à la saisie et à l'affichage.
+  maxGrade    Int      @default(10) @map("max_grade")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 

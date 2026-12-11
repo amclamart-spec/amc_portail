@@ -182,16 +182,19 @@ export default function useEvaluations() {
     return data;
   }, []);
 
-  const saveHomeworkMessage = useCallback(async ({ classId, date, message, attachmentFilename, attachmentBase64 }) => {
+  // Renvoie { ok, error } : le message du serveur (ex. fichier trop volumineux) est affiché tel quel.
+  const saveHomeworkMessage = useCallback(async ({ classId, date, message, attachmentFilename, attachmentMimeType, attachmentBase64 }) => {
     setLoading(true);
     setError(null);
 
     try {
-      const { data } = await api.post('/homework', { classId, date, message, attachmentFilename, attachmentBase64 });
-      return true;
+      await api.post('/homework', { classId, date, message, attachmentFilename, attachmentMimeType, attachmentBase64 });
+      return { ok: true };
     } catch (err) {
-      setError(err.response?.data?.error || 'Impossible d’enregistrer le message de devoirs');
-      return false;
+      const message = err.response?.data?.error
+        || (err.response?.status === 413 ? 'Fichier trop volumineux' : 'Impossible d’enregistrer le message de devoirs');
+      setError(message);
+      return { ok: false, error: message };
     } finally {
       setLoading(false);
     }
@@ -257,6 +260,20 @@ export default function useEvaluations() {
     }
   }, []);
 
+  // Notes d'une évaluation pour toute la classe ; renvoie { ok, error, saved }.
+  const savePeriodNotes = useCallback(async ({ classId, period, discipline, subject, grades }) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { data } = await api.post('/evaluations/notes', { classId, period, discipline, subject, grades });
+      return { ok: true, saved: data?.saved || 0 };
+    } catch (err) {
+      return { ok: false, error: err.response?.data?.error || 'Impossible d’enregistrer les notes' };
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   async function saveEvaluations(updatedRows) {
     setLoading(true);
     setError(null);
@@ -306,6 +323,7 @@ export default function useEvaluations() {
     saveAbsences,
     fetchPeriodNotes,
     savePeriodNote,
+    savePeriodNotes,
     saveEvaluations,
   };
 }

@@ -3,6 +3,8 @@ const { validateEvaluationPayload } = require('../models/Evaluation');
 const { sendMail } = require('../services/emailService');
 const { classAccessWhere, teacherHasClassAccess } = require('../utils/classAccessUtils');
 const { getFamilyEmailRecipients } = require('../utils/familyEmailUtils');
+const config = require('../config');
+const { getClassGradingConfig, getMaxGradeForClass, toStoredGrade } = require('./gradingScaleService');
 
 const prisma = new PrismaClient();
 
@@ -301,6 +303,14 @@ async function fetchAbsenceRanking({ teacherUserId, classId }) {
     .sort((a, b) => b.absenceCount - a.absenceCount || b.lateCount - a.lateCount);
 }
 
+// Séances support des notes de période (titre « TRIMESTRE_1 - … », « SEMESTRE_2 - … »,
+// « ANNUEL - … », voir upsertPeriodNote) : ce ne sont pas des séances de cours.
+const PERIOD_NOTE_LESSON_FILTERS = [
+  { title: { startsWith: 'TRIMESTRE_' } },
+  { title: { startsWith: 'SEMESTRE_' } },
+  { title: { startsWith: 'ANNUEL - ' } },
+];
+
 async function fetchAbsenceRoster({ teacherUserId, classId, date }) {
   const teacherProfile = await getTeacherProfile(teacherUserId);
   if (!teacherProfile) throw new Error('Profil professeur introuvable');
@@ -324,6 +334,7 @@ async function fetchAbsenceRoster({ teacherUserId, classId, date }) {
     where: {
       classId,
       date: { gte: targetDate, lt: nextDate },
+      NOT: PERIOD_NOTE_LESSON_FILTERS,
     },
     orderBy: [{ date: 'asc' }, { title: 'asc' }],
   });
@@ -404,11 +415,15 @@ async function saveAbsences({ teacherUserId, classId, date, lessonId, students }
     const nextDate = new Date(targetDate);
     nextDate.setDate(nextDate.getDate() + 1);
 
+    // Même séance que celle affichée par fetchAbsenceRoster (même tri) quand
+    // plusieurs séances existent ce jour-là.
     lesson = await prisma.lesson.findFirst({
       where: {
         classId,
         date: { gte: targetDate, lt: nextDate },
+        NOT: PERIOD_NOTE_LESSON_FILTERS,
       },
+      orderBy: [{ date: 'asc' }, { title: 'asc' }],
     });
 
     if (!lesson) {
@@ -440,21 +455,33 @@ async function saveAbsences({ teacherUserId, classId, date, lessonId, students }
     });
   }));
 
+  // L'appel se modifie après coup (élève arrivé en retard) : chaque famille n'est
+  // prévenue que d'un CHANGEMENT de statut fait lors de cet enregistrement, sinon
+  // chaque mise à jour de l'appel renverrait les mêmes mails.
+  const previousStatus = (studentRow) => evaluationByStudent.get(studentRow.studentId)?.status;
+  // Nouvel absent.
   const absentStudentIds = students
-    .filter((studentRow) => studentRow.status === 'missing')
+    .filter((studentRow) => studentRow.status === 'missing' && previousStatus(studentRow) !== 'missing')
     .map((studentRow) => studentRow.studentId);
-
-  // Élèves déclarés absents lors d'un précédent enregistrement de cette même
-  // feuille d'appel, et que le professeur vient de repasser à "présent" (arrivée
-  // après le début du cours) — déclenche un second mail distinct de celui d'absence.
+  // Nouveau retard (élève qui n'était pas noté absent).
+  const lateStudentIds = students
+    .filter((studentRow) => studentRow.status === 'late' && !['late', 'missing'].includes(previousStatus(studentRow)))
+    .map((studentRow) => studentRow.studentId);
+  // Noté absent lors d'un précédent enregistrement (la famille a reçu le mail
+  // d'absence), puis passé en retard : mail rectificatif « en retard et non absent ».
+  const absentToLateStudentIds = students
+    .filter((studentRow) => studentRow.status === 'late' && previousStatus(studentRow) === 'missing')
+    .map((studentRow) => studentRow.studentId);
+  // Noté absent lors d'un précédent enregistrement, repassé à « présent ».
   const nowPresentStudentIds = students
-    .filter((studentRow) => evaluationByStudent.get(studentRow.studentId)?.status === 'missing' && studentRow.status === 'on_time')
+    .filter((studentRow) => studentRow.status === 'on_time' && previousStatus(studentRow) === 'missing')
     .map((studentRow) => studentRow.studentId);
 
-  if (absentStudentIds.length > 0 || nowPresentStudentIds.length > 0) {
+  if (absentStudentIds.length > 0 || lateStudentIds.length > 0 || absentToLateStudentIds.length > 0 || nowPresentStudentIds.length > 0) {
     const lessonDate = new Date(lesson.date).toLocaleDateString('fr-FR');
     const classLabel = `${classRecord.level?.pole?.name || ''}${classRecord.level?.pole ? ' - ' : ''}${classRecord.level?.name || ''}`;
     const teacherName = `${teacherProfile.firstName || ''} ${teacherProfile.lastName || ''}`.trim();
+    const portalUrl = config.portalUrl;
 
     const groupStudentsByFamily = async (studentIds) => {
       if (studentIds.length === 0) return [];
@@ -485,48 +512,75 @@ async function saveAbsences({ teacherUserId, classId, date, lessonId, students }
       }));
     };
 
-    await sendFamilyEmails(absentStudentIds, (familyStudents) => {
-      const studentListHtml = familyStudents
-        .map((student) => `<li><strong>${student.firstName} ${student.lastName}</strong> — Classe : ${classLabel}</li>`)
-        .join('');
-      return {
-        subject: `AMC — Absence(s) de votre/vos membre(s) de famille le ${lessonDate}`,
-        contentHtml: `
-          <p>Bonjour,</p>
-          <p>Nous vous informons que votre enfant a été absent au cours suivant :</p>
-          <ul>${studentListHtml}</ul>
+    const studentListHtml = (familyStudents) => familyStudents
+      .map((student) => `<li><strong>${student.firstName} ${student.lastName}</strong> — Classe : ${classLabel}</li>`)
+      .join('');
+    const lessonInfoHtml = `
           <p><strong>Informations du cours</strong></p>
           <ul>
             <li>Cours : ${lesson.title}</li>
             <li>Date : ${lessonDate}</li>
             <li>Classe : ${classLabel}</li>
             <li>Professeur : ${teacherName}</li>
-          </ul>
-          <p>Merci de justifier son absence en vous connectant à votre espace famille (onglet absence). Ne pas répondre à ce mail car il ne sera pas traité par l'administration.</p>
+          </ul>`;
+    // Bas de chaque mail : signature et lien vers le portail.
+    const footerHtml = `
           <p>Cordialement,<br/>Administration PARTAGE</p>
+          <hr style="border:none;border-top:1px solid #E5E7EB;margin:20px 0 12px;" />
+          <p style="font-size:13px;color:#6B7280;">Portail AMC : <a href="${portalUrl}">${portalUrl.replace(/^https?:\/\//, '')}</a></p>`;
+
+    await sendFamilyEmails(absentStudentIds, (familyStudents) => ({
+      subject: `AMC — Absence(s) de votre/vos membre(s) de famille le ${lessonDate}`,
+      contentHtml: `
+          <p>Bonjour,</p>
+          <p>Nous vous informons que votre enfant a été absent au cours suivant :</p>
+          <ul>${studentListHtml(familyStudents)}</ul>
+          ${lessonInfoHtml}
+          <p>Merci de justifier son absence en vous connectant à votre espace famille (onglet absence) sur le portail : <a href="${portalUrl}">${portalUrl}</a>. Ne pas répondre à ce mail car il ne sera pas traité par l'administration.</p>
+          ${footerHtml}
+        `,
+    }));
+
+    await sendFamilyEmails(lateStudentIds, (familyStudents) => {
+      const plural = familyStudents.length > 1;
+      return {
+        subject: `AMC — Retard de ${plural ? 'vos enfants' : 'votre enfant'} au cours du ${lessonDate}`,
+        contentHtml: `
+          <p>Bonjour,</p>
+          <p>Nous vous informons que ${plural ? 'vos enfants sont arrivés' : 'votre enfant est arrivé'} en retard au cours suivant :</p>
+          <ul>${studentListHtml(familyStudents)}</ul>
+          ${lessonInfoHtml}
+          <p>Vous pouvez consulter le suivi des absences et retards dans votre espace famille sur le portail : <a href="${portalUrl}">${portalUrl}</a>. Ne pas répondre à ce mail car il ne sera pas traité par l'administration.</p>
+          ${footerHtml}
+        `,
+      };
+    });
+
+    await sendFamilyEmails(absentToLateStudentIds, (familyStudents) => {
+      const plural = familyStudents.length > 1;
+      return {
+        subject: `AMC — Rectificatif : ${plural ? 'vos enfants sont notés' : 'votre enfant est noté'} en retard et non absent${plural ? 's' : ''} au cours du ${lessonDate}`,
+        contentHtml: `
+          <p>Bonjour,</p>
+          <p>Vous avez reçu un mail vous informant de l'absence de ${plural ? 'vos enfants' : 'votre enfant'} au cours ci-dessous. ${plural ? 'Vos enfants sont finalement arrivés' : 'Votre enfant est finalement arrivé'} après l'appel et ${plural ? 'sont' : 'est'} désormais noté${plural ? 's' : ''} <strong>en retard</strong> et non absent${plural ? 's' : ''}.</p>
+          <ul>${studentListHtml(familyStudents)}</ul>
+          ${lessonInfoHtml}
+          <p>Vous pouvez consulter le suivi des absences et retards dans votre espace famille sur le portail : <a href="${portalUrl}">${portalUrl}</a>. Ne pas répondre à ce mail car il ne sera pas traité par l'administration.</p>
+          ${footerHtml}
         `,
       };
     });
 
     await sendFamilyEmails(nowPresentStudentIds, (familyStudents) => {
-      const studentListHtml = familyStudents
-        .map((student) => `<li><strong>${student.firstName} ${student.lastName}</strong> — Classe : ${classLabel}</li>`)
-        .join('');
       const plural = familyStudents.length > 1;
       return {
         subject: `AMC — ${plural ? 'Vos enfants sont' : 'Votre enfant est'} bien présent${plural ? 's' : ''} au cours du ${lessonDate}`,
         contentHtml: `
           <p>Bonjour,</p>
           <p>Nous vous informons que ${plural ? 'vos enfants sont arrivés et sont' : 'votre enfant est arrivé et est'} désormais présent${plural ? 's' : ''} au cours suivant :</p>
-          <ul>${studentListHtml}</ul>
-          <p><strong>Informations du cours</strong></p>
-          <ul>
-            <li>Cours : ${lesson.title}</li>
-            <li>Date : ${lessonDate}</li>
-            <li>Classe : ${classLabel}</li>
-            <li>Professeur : ${teacherName}</li>
-          </ul>
-          <p>Cordialement,<br/>Administration PARTAGE</p>
+          <ul>${studentListHtml(familyStudents)}</ul>
+          ${lessonInfoHtml}
+          ${footerHtml}
         `,
       };
     });
@@ -586,6 +640,8 @@ function getPeriodRange(schoolYear, pole, periodKey) {
   const startDate = new Date(schoolYear.startDate);
   const endDate = new Date(schoolYear.endDate);
 
+  if (periodKey === 'ANNUEL') return [startDate, new Date(endDate.getTime() + 86400000)];
+
   if (pole.period === 'TRIMESTRIEL') {
     const second = new Date(startDate);
     second.setMonth(second.getMonth() + 3);
@@ -623,14 +679,16 @@ async function fetchPeriodNotes({ teacherUserId, classId, period }) {
   const range = getPeriodRange(classRecord.schoolYear, classRecord.level.pole, period);
   if (!range) throw new Error('Période invalide ou non supportée pour cette classe');
 
-  const [periodStart, periodEnd] = range;
+  // Uniquement les évaluations de cette période (séances « PERIODE - intitulé »
+  // créées par upsertPeriodNote), toutes : les séances d'appel de la période
+  // apparaissaient comme des colonnes de notes à 0, et la limite de 5 colonnes
+  // masquait les évaluations suivantes.
   const lessons = await prisma.lesson.findMany({
     where: {
       classId,
-      date: { gte: periodStart, lt: periodEnd },
+      title: { startsWith: `${period} - ` },
     },
-    orderBy: [{ date: 'asc' }, { title: 'asc' }],
-    take: 5,
+    orderBy: [{ createdAt: 'asc' }, { title: 'asc' }],
   });
 
   const enrollments = await prisma.enrollment.findMany({
@@ -652,20 +710,27 @@ async function fetchPeriodNotes({ teacherUserId, classId, period }) {
     evaluation,
   ]));
 
+  const { maxGrade } = await getClassGradingConfig(classId);
+
   const students = enrollments.map((enrollment) => ({
     studentId: enrollment.student.id,
     studentName: `${enrollment.student.firstName} ${enrollment.student.lastName}`,
+    // Notes stockées sur 10 ; chaque évaluation précise son barème (lessons[].maxGrade).
     notes: lessons.map((lesson) => {
       const evaluation = evaluationMap.get(`${enrollment.student.id}_${lesson.id}`);
-      return evaluation?.grade ?? 0;
+      // Pas de note saisie pour cet élève : vide (et non 0, qui fausserait la moyenne).
+      return evaluation?.submitted ? evaluation.grade : null;
     }),
   }));
 
   return {
+    // Barème par défaut de la classe : sert à afficher les moyennes.
+    maxGrade,
     lessons: lessons.map((lesson) => ({
       id: lesson.id,
-      label: lesson.title,
+      label: lesson.title.slice(`${period} - `.length) || lesson.title,
       date: lesson.date,
+      maxGrade: lesson.maxGrade,
     })),
     students,
   };
@@ -789,7 +854,12 @@ async function upsertEvaluation({ teacherUserId, studentId, lessonId, grade, app
   });
 }
 
-async function upsertPeriodNote({ teacherUserId, classId, period, studentId, discipline, grade }) {
+// Notes d'une évaluation de période pour plusieurs élèves en une fois (saisie de
+// toute la classe). Chaque note est saisie dans le barème de l'évaluation (sur 10
+// ou sur 20, voir gradingScaleService) puis stockée sur 10 ; une note vide (null)
+// efface la note de l'élève. `subject` : matière éventuelle, définie par
+// l'administration, qui détermine le barème et préfixe l'intitulé.
+async function upsertPeriodNotes({ teacherUserId, classId, period, discipline, subject, grades }) {
   const teacherProfile = await getTeacherProfile(teacherUserId);
   if (!teacherProfile) throw new Error('Profil professeur introuvable');
 
@@ -800,43 +870,104 @@ async function upsertPeriodNote({ teacherUserId, classId, period, studentId, dis
   if (!classRecord) throw new Error('Vous n\'avez pas accès à cette classe');
   if (!classRecord.schoolYear) throw new Error('Année scolaire introuvable pour cette classe');
 
+  const cleanSubject = String(subject || '').trim();
+  const cleanDiscipline = String(discipline || '').trim();
+  if (!cleanDiscipline) {
+    const error = new Error('L\'intitulé de l\'évaluation est requis');
+    error.statusCode = 400;
+    throw error;
+  }
+
   // La leçon support d'une note de période doit être datée DANS la période visée
   // (getPeriodRange filtre ensuite les notes du bulletin par plage de dates) —
   // sinon toute note de Trimestre 2/3 ou Semestre 2 retombe dans la période 1.
   const range = getPeriodRange(classRecord.schoolYear, classRecord.level?.pole, period);
   const lessonDate = range ? range[0] : (classRecord.schoolYear.startDate || new Date());
 
-  const noteLessonTitle = `${period} - ${discipline}`;
-  let noteLesson = await prisma.lesson.findFirst({ where: { classId, title: noteLessonTitle } });
-  if (!noteLesson) {
-    noteLesson = await prisma.lesson.create({
-      data: {
-        classId,
-        title: noteLessonTitle,
-        description: `Note de période ${period} (${discipline})`,
-        date: lessonDate,
-      },
-    });
-  } else if (noteLesson.date.getTime() !== lessonDate.getTime()) {
-    noteLesson = await prisma.lesson.update({ where: { id: noteLesson.id }, data: { date: lessonDate } });
+  const evaluationLabel = cleanSubject && !cleanDiscipline.toLowerCase().startsWith(cleanSubject.toLowerCase())
+    ? `${cleanSubject} — ${cleanDiscipline}`
+    : cleanDiscipline;
+  const noteLessonTitle = `${period} - ${evaluationLabel}`;
+  const existingLesson = await prisma.lesson.findFirst({ where: { classId, title: noteLessonTitle } });
+
+  // Une évaluation déjà commencée garde son barème, même si le paramétrage change
+  // ensuite : toutes les notes d'une même colonne restent comparables.
+  const maxGrade = existingLesson?.maxGrade || await getMaxGradeForClass(classId, cleanSubject || null);
+
+  const enrolled = await prisma.enrollment.findMany({
+    where: { classId, status: { in: ['PENDING', 'CONFIRMED'] } },
+    select: { studentId: true },
+  });
+  const enrolledIds = new Set(enrolled.map((enrollment) => enrollment.studentId));
+
+  const entries = (Array.isArray(grades) ? grades : []).map(({ studentId, grade }) => {
+    if (!enrolledIds.has(studentId)) {
+      const error = new Error('Un des élèves n\'est pas inscrit dans cette classe');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (grade === null || grade === undefined || grade === '') return { studentId, grade: null };
+    const enteredGrade = Number(String(grade).replace(',', '.'));
+    if (!Number.isFinite(enteredGrade) || enteredGrade < 0 || enteredGrade > maxGrade) {
+      const error = new Error(`Les notes doivent être comprises entre 0 et ${maxGrade}`);
+      error.statusCode = 400;
+      throw error;
+    }
+    return { studentId, grade: enteredGrade };
+  });
+  if (!entries.some((entry) => entry.grade !== null) && !existingLesson) {
+    const error = new Error('Saisissez au moins une note');
+    error.statusCode = 400;
+    throw error;
   }
 
-  const payload = {
-    studentId,
-    lessonId: noteLesson.id,
-    grade,
-    appreciation: '',
-    submitted: true,
-    status: 'on_time',
-    justification: '',
-  };
-  validateEvaluationPayload(payload);
+  return prisma.$transaction(async (tx) => {
+    let noteLesson = existingLesson;
+    if (!noteLesson) {
+      noteLesson = await tx.lesson.create({
+        data: {
+          classId,
+          title: noteLessonTitle,
+          description: `Note de période ${period} (${evaluationLabel})`,
+          date: lessonDate,
+          maxGrade,
+        },
+      });
+    } else if (noteLesson.date.getTime() !== lessonDate.getTime()) {
+      noteLesson = await tx.lesson.update({ where: { id: noteLesson.id }, data: { date: lessonDate } });
+    }
 
-  return prisma.evaluation.upsert({
-    where: { studentId_lessonId: { studentId, lessonId: noteLesson.id } },
-    create: payload,
-    update: payload,
-  });
+    let saved = 0;
+    for (const entry of entries) {
+      if (entry.grade === null) {
+        await tx.evaluation.deleteMany({ where: { studentId: entry.studentId, lessonId: noteLesson.id, submitted: true } });
+        continue;
+      }
+      const payload = {
+        studentId: entry.studentId,
+        lessonId: noteLesson.id,
+        grade: toStoredGrade(entry.grade, maxGrade),
+        appreciation: '',
+        submitted: true,
+        status: 'on_time',
+        justification: '',
+      };
+      validateEvaluationPayload(payload);
+      await tx.evaluation.upsert({
+        where: { studentId_lessonId: { studentId: entry.studentId, lessonId: noteLesson.id } },
+        create: payload,
+        update: payload,
+      });
+      saved += 1;
+    }
+    return { lessonId: noteLesson.id, maxGrade, saved };
+  }, { timeout: 30000 });
+}
+
+// Note d'un seul élève (ancienne saisie, conservée pour compatibilité).
+async function upsertPeriodNote({ teacherUserId, classId, period, studentId, discipline, subject, grade }) {
+  const result = await upsertPeriodNotes({ teacherUserId, classId, period, discipline, subject, grades: [{ studentId, grade }] });
+  return prisma.evaluation.findUnique({ where: { studentId_lessonId: { studentId, lessonId: result.lessonId } } });
 }
 
 module.exports = {
@@ -855,4 +986,5 @@ module.exports = {
   upsertEvaluation,
   fetchPeriodNotes,
   upsertPeriodNote,
+  upsertPeriodNotes,
 };

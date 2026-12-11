@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FiLoader, FiPrinter, FiDownload, FiCheck, FiX, FiSave, FiEdit2, FiTrash2 } from 'react-icons/fi';
 import toast from 'react-hot-toast';
 import api from '../../api/axios';
@@ -118,6 +118,13 @@ function gradeBg(g, max = 10) {
   const pct = (g / max) * 100;
   return pct >= 80 ? '#F0FDF4' : pct >= 70 ? '#F0F9FF' : pct >= 60 ? '#FFFBEB' : '#FEF2F2';
 }
+// Les notes arrivent stockées sur 10 ; `max` est le barème d'affichage (10 ou 20,
+// paramétré par l'administration dans « Paramétrage des notes »).
+function scaleGrade(grade, max = 10) {
+  if (grade == null || grade === '') return null;
+  return Math.round(((Number(grade) * max) / 10) * 100) / 100;
+}
+
 function mention(avg, max = 10) {
   if (avg == null) return null;
   const pct = (Number(avg) / max) * 100;
@@ -174,6 +181,9 @@ function EmptyState({ icon, text }) {
 }
 
 /* ─── déclaration/justification famille d'une absence (feuille d'appel) ─────── */
+// Même limite que le serveur (homeworkService).
+const MAX_HOMEWORK_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
 const ABSENCE_REASON_LABELS = { MALADE: 'Malade', VOYAGE: 'Voyage', AUTRE: 'Autre' };
 const JUSTIF_STATUS_META = {
   PENDING:   { label: 'En attente de validation', color: '#92400E' },
@@ -201,16 +211,23 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
   const [selectedPeriod,      setSelectedPeriod]      = useState('');
   const [dateFilter,          setDateFilter]           = useState('');
   const [rows,                setRows]                = useState([]);
+  // Date de séance courante, lue par le chargement des élèves de la classe (voir plus bas).
+  const dateFilterRef = useRef('');
+  dateFilterRef.current = dateFilter;
   const [noteColumns,         setNoteColumns]         = useState([]);
   const [noteRows,            setNoteRows]            = useState([]);
   const [classStudents,       setClassStudents]       = useState([]);
   const [newNoteDiscipline,   setNewNoteDiscipline]   = useState('');
-  const [newNoteGrade,        setNewNoteGrade]        = useState('');
-  const [newNoteStudentId,    setNewNoteStudentId]    = useState('');
+  const [newNoteSubject,      setNewNoteSubject]      = useState('');
+  // Saisie des notes de toute la classe : évaluation existante (clé de colonne) ou nouvelle ('').
+  const [noteEntryKey,        setNoteEntryKey]        = useState('');
+  const [noteEntryGrades,     setNoteEntryGrades]     = useState({});
+  const [gradingConfig,       setGradingConfig]       = useState({ maxGrade: 10, subjects: [] });
   const [saving,              setSaving]              = useState(false);
   const [activeModule,        setActiveModule]        = useState('absences');
   const [homeworkBody,        setHomeworkBody]        = useState('');
   const [homeworkAttachment,  setHomeworkAttachment]  = useState(null);
+  const [homeworkFileInputKey, setHomeworkFileInputKey] = useState(0);
   const [homeworkAttachmentUrl, setHomeworkAttachmentUrl] = useState(null);
   const [absenceHistoryModalOpen, setAbsenceHistoryModalOpen] = useState(false);
   const [absenceHistoryRows,  setAbsenceHistoryRows]  = useState([]);
@@ -285,7 +302,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
     fetchClassRanking, fetchStats, fetchLessons, fetchAbsences,
     fetchAbsenceHistory, fetchClassJustifications, decideJustification, fetchClassStudents, fetchHomeworkMessage, fetchHomeworkHistory,
     saveHomeworkMessage, deleteHomeworkMessage, saveAbsences, saveEvaluations,
-    fetchPeriodNotes, savePeriodNote,
+    fetchPeriodNotes, savePeriodNotes,
   } = useEvaluations();
 
   /* ── historique des devoirs : filtrage par date, statut de complétion, pièce jointe et recherche texte ── */
@@ -398,7 +415,12 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
     fetchClassStudents({ classId: selectedClassId }).then((students) => {
       const list = students || [];
       setClassStudents(list);
-      setRows(list.map((s) => ({ ...s, status: s.status || 'on_time', justification: '' })));
+      // Une séance est choisie : la feuille d'appel (statuts enregistrés) est chargée
+      // par l'effet des absences. Cette liste « tous présents », arrivée après coup,
+      // l'écrasait — et un nouvel enregistrement effaçait alors les absences saisies.
+      if (!dateFilterRef.current) {
+        setRows(list.map((s) => ({ ...s, status: s.status || 'on_time', justification: '' })));
+      }
     });
   }, [selectedClassId, fetchClassStudents]);
 
@@ -414,12 +436,15 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
 
     if (activeModule === 'absences') {
       if (!dateFilter) return;
+      // Ignore la réponse d'une date ou d'une classe quittée entre-temps.
+      let cancelled = false;
       fetchAbsences({ classId: selectedClassId, date: dateFilter }).then((data) => {
+        if (cancelled) return;
         if (data?.students) setRows(data.students.map((s) => ({ ...s })));
         else setRows([]);
       });
       fetchStats({ classId: selectedClassId, module: 'absences' });
-      return;
+      return () => { cancelled = true; };
     }
 
     if (activeModule === 'devoirs') {
@@ -434,17 +459,22 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
 
     if (activeModule === 'notes') {
       if (!selectedPeriod) { setNoteColumns([]); setNoteRows([]); return; }
-      fetchPeriodNotes({ classId: selectedClassId, period: selectedPeriod }).then((result) => {
-        setNoteColumns(result.lessons.map((l, i) => ({ header: l.label || `Note ${i + 1}`, accessorKey: `d_${i}` })));
-        setNoteRows(result.students.map((s) => ({
-          id: s.studentId || s.id,
-          studentName: s.studentName || `${s.firstName || ''} ${s.lastName || ''}`.trim(),
-          ...s.notes.reduce((acc, g, i) => { acc[`d_${i}`] = g; return acc; }, {}),
-        })));
-      });
+      fetchPeriodNotes({ classId: selectedClassId, period: selectedPeriod }).then(applyPeriodNotes);
       fetchStats({ classId: selectedClassId, module: 'notes' });
     }
   }, [activeModule, dateFilter, selectedClassId, selectedPeriod, fetchAbsences, fetchHomeworkMessage, fetchStats, fetchClassRanking, fetchPeriodNotes]);
+
+  /* ── barème des notes de la classe (paramétré par l'administration) ── */
+  useEffect(() => {
+    setGradingConfig({ maxGrade: 10, subjects: [] });
+    setNewNoteSubject('');
+    if (!selectedClassId) return undefined;
+    let cancelled = false;
+    api.get('/evaluations/grading-config', { params: { classId: selectedClassId } })
+      .then(({ data }) => { if (!cancelled) setGradingConfig({ maxGrade: data?.maxGrade || 10, subjects: data?.subjects || [] }); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedClassId]);
 
   /* ── auto-select period ── */
   useEffect(() => {
@@ -517,6 +547,17 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
     setDateFilter(value);
   };
 
+  // Appel déjà enregistré pour cette séance : il reste modifiable (élève arrivé en retard…).
+  const attendanceAlreadySaved = Boolean(dateFilter) && rows.some((r) => r.evaluationId);
+
+  // Rouvre un appel passé depuis l'historique pour le modifier.
+  const openAttendanceForEdit = (lessonDate) => {
+    const d = new Date(lessonDate);
+    const pad = (n) => String(n).padStart(2, '0');
+    setDateFilter(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+    setAbsenceHistoryModalOpen(false);
+  };
+
   /* ── handlers ── */
   const handleStatusToggle = (studentId, status) => {
     setRows((prev) => prev.map((r) => r.studentId === studentId ? { ...r, status } : r));
@@ -537,7 +578,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
     });
     setSaving(false);
     if (ok) {
-      toast.success('Absences enregistrées');
+      toast.success(attendanceAlreadySaved ? 'Appel mis à jour' : 'Appel enregistré');
       fetchAbsences({ classId: selectedClassId, date: dateFilter }).then((data) => { if (data?.students) setRows(data.students.map((s) => ({ ...s }))); });
       api.get('/absences/ranking', { params: { classId: selectedClassId } })
         .then(({ data }) => setAbsenceRanking(data.ranking || []))
@@ -548,28 +589,111 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
   const handleSaveHomework = async () => {
     if (!dateFilter) { toast.error('Sélectionnez une date'); return; }
     if (!homeworkBody.trim()) { toast.error('Rédigez le message de devoirs'); return; }
+    if (homeworkAttachment?.reading) { toast.error('Lecture du fichier en cours, réessayez dans un instant'); return; }
     setSaving(true);
-    const ok = await saveHomeworkMessage({ classId: selectedClassId, date: dateFilter, message: homeworkBody, attachmentFilename: homeworkAttachment?.name, attachmentBase64: homeworkAttachment?.base64 });
+    const result = await saveHomeworkMessage({
+      classId: selectedClassId,
+      date: dateFilter,
+      message: homeworkBody,
+      attachmentFilename: homeworkAttachment?.name,
+      attachmentMimeType: homeworkAttachment?.type,
+      attachmentBase64: homeworkAttachment?.base64,
+    });
     setSaving(false);
-    if (ok) { toast.success('Devoir publié'); fetchHomeworkHistory({ classId: selectedClassId }); setHomeworkBody(''); setHomeworkAttachment(null); setDateFilter(''); }
-    else { toast.error('Échec de la publication'); }
+    if (result.ok) {
+      toast.success(homeworkAttachment ? 'Devoir publié avec sa pièce jointe' : 'Devoir publié');
+      fetchHomeworkHistory({ classId: selectedClassId });
+      setHomeworkBody('');
+      setHomeworkAttachment(null);
+      setHomeworkFileInputKey((key) => key + 1);
+      setDateFilter('');
+    } else {
+      toast.error(`Échec de la publication : ${result.error}`);
+    }
   };
 
-  const handleSavePeriodNote = async () => {
-    if (!selectedPeriod || !newNoteStudentId || !newNoteDiscipline) { toast.error('Remplissez tous les champs'); return; }
-    const g = Number(newNoteGrade);
-    if (!Number.isFinite(g) || g < 0 || g > 10) { toast.error('Note entre 0 et 10'); return; }
+  // Lecture du fichier en base64 avant l'envoi ; le bouton Publier attend la fin de la lecture.
+  const handleHomeworkFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) { setHomeworkAttachment(null); return; }
+    if (file.size > MAX_HOMEWORK_ATTACHMENT_BYTES) {
+      toast.error(`« ${file.name} » dépasse 10 Mo (${(file.size / 1024 / 1024).toFixed(1)} Mo). Compressez le PDF ou scannez en qualité réduite.`);
+      e.target.value = '';
+      setHomeworkAttachment(null);
+      return;
+    }
+    setHomeworkAttachment({ name: file.name, type: file.type, size: file.size, reading: true });
+    const reader = new FileReader();
+    reader.onload = () => setHomeworkAttachment({ name: file.name, type: file.type, size: file.size, base64: reader.result?.toString().split(',')[1] });
+    reader.onerror = () => {
+      toast.error(`Impossible de lire « ${file.name} »`);
+      e.target.value = '';
+      setHomeworkAttachment(null);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Colonnes (évaluations) et lignes (notes stockées sur 10) du tableau des notes.
+  function applyPeriodNotes(result) {
+    setNoteColumns(result.lessons.map((l, i) => ({ header: l.label || `Note ${i + 1}`, accessorKey: `d_${i}`, maxGrade: l.maxGrade || 10 })));
+    setNoteRows(result.students.map((s) => ({
+      id: s.studentId || s.id,
+      studentName: s.studentName || `${s.firstName || ''} ${s.lastName || ''}`.trim(),
+      ...s.notes.reduce((acc, g, i) => { acc[`d_${i}`] = g; return acc; }, {}),
+    })));
+  }
+
+  // Choix de l'évaluation à saisir : une évaluation existante pré-remplit les notes.
+  const selectNoteEntry = (key) => {
+    setNoteEntryKey(key);
+    if (!key) { setNoteEntryGrades({}); return; }
+    const column = noteColumns.find((c) => c.accessorKey === key);
+    const grades = {};
+    noteRows.forEach((row) => {
+      const value = scaleGrade(row[key], column?.maxGrade || 10);
+      if (value != null) grades[String(row.id)] = String(value);
+    });
+    setNoteEntryGrades(grades);
+  };
+
+  const handleSaveNotes = async () => {
+    if (!selectedPeriod) { toast.error('Sélectionnez une période'); return; }
+    const column = noteColumns.find((c) => c.accessorKey === noteEntryKey);
+    const discipline = column ? column.header : newNoteDiscipline.trim();
+    if (!discipline) { toast.error('Indiquez l\'intitulé de l\'évaluation'); return; }
+    const grades = [];
+    for (const student of classStudents) {
+      const studentId = String(student.studentId || student.id);
+      const raw = String(noteEntryGrades[studentId] ?? '').trim().replace(',', '.');
+      if (raw === '') {
+        // Évaluation existante : un champ vidé efface la note de l'élève.
+        if (column) grades.push({ studentId, grade: null });
+        continue;
+      }
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0 || value > noteEntryMax) {
+        toast.error(`Note invalide pour ${student.studentName || 'un élève'} : entre 0 et ${noteEntryMax}`);
+        return;
+      }
+      grades.push({ studentId, grade: value });
+    }
+    if (!column && grades.length === 0) { toast.error('Saisissez au moins une note'); return; }
     setSaving(true);
-    const ok = await savePeriodNote({ classId: selectedClassId, period: selectedPeriod, studentId: newNoteStudentId, discipline: newNoteDiscipline, grade: g });
+    const result = await savePeriodNotes({
+      classId: selectedClassId,
+      period: selectedPeriod,
+      discipline,
+      subject: column ? '' : newNoteSubject,
+      grades,
+    });
     setSaving(false);
-    if (ok) {
-      toast.success('Note enregistrée');
-      setNewNoteDiscipline(''); setNewNoteGrade(''); setNewNoteStudentId('');
-      fetchPeriodNotes({ classId: selectedClassId, period: selectedPeriod }).then((result) => {
-        setNoteColumns(result.lessons.map((l, i) => ({ header: l.label || `Note ${i + 1}`, accessorKey: `d_${i}` })));
-        setNoteRows(result.students.map((s) => ({ id: s.studentId || s.id, studentName: s.studentName || `${s.firstName || ''} ${s.lastName || ''}`.trim(), ...s.notes.reduce((acc, g2, i) => { acc[`d_${i}`] = g2; return acc; }, {}) })));
-      });
-    } else { toast.error('Impossible d\'enregistrer la note'); }
+    if (!result.ok) { toast.error(result.error); return; }
+    toast.success(`${result.saved} note${result.saved > 1 ? 's' : ''} enregistrée${result.saved > 1 ? 's' : ''}`);
+    setNoteEntryKey('');
+    setNoteEntryGrades({});
+    setNewNoteDiscipline('');
+    setNewNoteSubject('');
+    fetchPeriodNotes({ classId: selectedClassId, period: selectedPeriod }).then(applyPeriodNotes);
   };
 
   const handleDeleteHomework = async (id) => {
@@ -602,10 +726,17 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
   const ranking = classRanking;
   const studentsInDifficulty = useMemo(() => classRanking.filter((r) => r.grade < 6).length, [classRanking]);
 
+  /* ── barème des notes ── */
+  const classMaxGrade = gradingConfig.maxGrade || 10;
+  const noteEntryColumn = noteColumns.find((c) => c.accessorKey === noteEntryKey);
+  const noteEntryMax = noteEntryColumn
+    ? noteEntryColumn.maxGrade
+    : (gradingConfig.subjects.find((s) => s.subject === newNoteSubject)?.maxGrade || classMaxGrade);
+
   /* ── bulletin derived ── */
   const bulletinRow   = noteRows.find((r) => String(r.id) === String(bulletinStudentId));
   const bulletinGrades = bulletinRow
-    ? noteColumns.map((c) => ({ label: c.header, grade: bulletinRow[c.accessorKey] }))
+    ? noteColumns.map((c) => ({ label: c.header, grade: bulletinRow[c.accessorKey], maxGrade: c.maxGrade }))
     : [];
   const validBulletinGrades = bulletinGrades.filter((g) => g.grade != null && g.grade !== '');
   const bulletinAvg   = validBulletinGrades.length > 0
@@ -709,7 +840,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
               <div className="stat-info">
                 <h4>{studentsInDifficulty}</h4>
                 <p>En difficulté</p>
-                <small style={{ color: '#6B7280' }}>Moy. &lt; 6/10</small>
+                <small style={{ color: '#6B7280' }}>Moy. &lt; {scaleGrade(6, classMaxGrade)}/{classMaxGrade}</small>
               </div>
             </div>
           </div>
@@ -730,8 +861,8 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                         <Avatar name={r.studentName} size={28} />
                         <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: 'var(--amc-text)' }}>{r.studentName}</span>
                         <div style={{ width: 48, height: 48, borderRadius: '50%', border: `2.5px solid ${color}`, background: gradeBg(r.grade), display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
-                          <span style={{ fontSize: 13, fontWeight: 800, color, lineHeight: 1 }}>{r.grade}</span>
-                          <span style={{ fontSize: 8, color: '#6B7280', lineHeight: 1 }}>/10</span>
+                          <span style={{ fontSize: 13, fontWeight: 800, color, lineHeight: 1 }}>{scaleGrade(r.grade, classMaxGrade)}</span>
+                          <span style={{ fontSize: 8, color: '#6B7280', lineHeight: 1 }}>/{classMaxGrade}</span>
                         </div>
                       </div>
                     );
@@ -949,7 +1080,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                     onClick={handleSaveAbsences}
                     disabled={saving || !dateFilter || rows.length === 0}
                   >
-                    <FiSave size={14} /> {saving ? 'Enregistrement…' : 'Enregistrer l\'appel'}
+                    <FiSave size={14} /> {saving ? 'Enregistrement…' : attendanceAlreadySaved ? 'Mettre à jour l\'appel' : 'Enregistrer l\'appel'}
                   </button>
                 </div>
               </div>
@@ -970,6 +1101,11 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                   {!dateFilter && (
                     <div style={{ marginBottom: 12, padding: '8px 12px', background: '#FFFBEB', border: '1px solid #FCD34D', borderRadius: 'var(--amc-border-radius)', fontSize: 12, color: '#92400E' }}>
                       Sélectionnez une date ci-dessus pour enregistrer l'appel
+                    </div>
+                  )}
+                  {attendanceAlreadySaved && (
+                    <div style={{ marginBottom: 12, padding: '8px 12px', background: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: 'var(--amc-border-radius)', fontSize: 12, color: '#1E40AF' }}>
+                      Appel déjà enregistré pour cette séance. Vous pouvez encore le modifier, par exemple passer un élève arrivé après l'appel de « Absent » à « Retard », puis cliquer sur « Mettre à jour l'appel ». La famille est prévenue par mail du retard, avec le lien du portail.
                     </div>
                   )}
                   <div style={{ display: 'flex', gap: 12, marginBottom: 12, flexWrap: 'wrap', fontSize: 12, color: '#6B7280' }}>
@@ -1125,20 +1261,25 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                   </div>
                   <div className="form-group">
                     <label style={{ fontSize: 13, fontWeight: 700 }}>Pièce jointe (optionnelle)</label>
-                    <input type="file" className="form-control" onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) { setHomeworkAttachment(null); return; }
-                      const reader = new FileReader();
-                      reader.onload = () => setHomeworkAttachment({ name: file.name, base64: reader.result?.toString().split(',')[1] });
-                      reader.readAsDataURL(file);
-                    }} />
+                    <input
+                      key={homeworkFileInputKey}
+                      type="file"
+                      className="form-control"
+                      accept=".pdf,application/pdf,image/*,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.txt,.mp3,.mp4"
+                      onChange={handleHomeworkFileChange}
+                    />
+                    <small style={{ color: '#6B7280', display: 'block', marginTop: 4 }}>
+                      {homeworkAttachment
+                        ? `${homeworkAttachment.reading ? 'Lecture de' : 'Fichier prêt :'} ${homeworkAttachment.name} (${(homeworkAttachment.size / 1024 / 1024).toFixed(1)} Mo)`
+                        : 'PDF, image, Word… 10 Mo maximum'}
+                    </small>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                     <button
                       className="btn"
                       style={{ background: T.primary, color: '#fff' }}
                       onClick={handleSaveHomework}
-                      disabled={saving || !dateFilter || !homeworkBody.trim()}
+                      disabled={saving || homeworkAttachment?.reading || !dateFilter || !homeworkBody.trim()}
                     >
                       <FiSave size={14} /> {saving ? 'Publication…' : 'Publier'}
                     </button>
@@ -1263,9 +1404,10 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                               <button className="btn btn-outline btn-sm" onClick={() => setEditHomework(null)}>Annuler</button>
                               <button className="btn btn-sm" style={{ background: T.primary, color: '#fff' }} disabled={saving} onClick={async () => {
                                 setSaving(true);
-                                const ok = await saveHomeworkMessage({ classId: selectedClassId, date: hw.date, message: editBody });
+                                const result = await saveHomeworkMessage({ classId: selectedClassId, date: hw.date, message: editBody });
                                 setSaving(false);
-                                if (ok) { toast.success('Devoir mis à jour'); setEditHomework(null); fetchHomeworkHistory({ classId: selectedClassId }); }
+                                if (result.ok) { toast.success('Devoir mis à jour'); setEditHomework(null); fetchHomeworkHistory({ classId: selectedClassId }); }
+                                else { toast.error(`Échec de la mise à jour : ${result.error}`); }
                               }}>
                                 {saving ? '…' : 'Sauvegarder'}
                               </button>
@@ -1336,7 +1478,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                 {stats?.averageGrade != null && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px', background: gradeBg(stats.averageGrade), borderRadius: 'var(--amc-border-radius)', border: '1px solid var(--amc-border)', alignSelf: 'end' }}>
                     <span style={{ fontSize: 12, color: '#6B7280' }}>Moyenne de classe</span>
-                    <span style={{ fontSize: 20, fontWeight: 800, color: gradeColor(stats.averageGrade) }}>{stats.averageGrade.toFixed(1)}/10</span>
+                    <span style={{ fontSize: 20, fontWeight: 800, color: gradeColor(stats.averageGrade) }}>{scaleGrade(stats.averageGrade, classMaxGrade).toFixed(1)}/{classMaxGrade}</span>
                   </div>
                 )}
               </div>
@@ -1359,10 +1501,12 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                       <tr>
                         <th style={{ padding: '8px 12px', background: T.primary, color: '#fff', fontWeight: 700, fontSize: 12, textAlign: 'left', whiteSpace: 'nowrap' }}>Élève</th>
                         {noteColumns.map((c) => (
-                          <th key={c.accessorKey} style={{ padding: '8px 10px', background: T.primary, color: '#fff', fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap' }}>{c.header}</th>
+                          <th key={c.accessorKey} style={{ padding: '8px 10px', background: T.primary, color: '#fff', fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap' }}>
+                            {c.header} <span style={{ fontWeight: 400, opacity: 0.85 }}>/{c.maxGrade}</span>
+                          </th>
                         ))}
                         {noteColumns.length > 0 && (
-                          <th style={{ padding: '8px 10px', background: T.dark, color: '#fff', fontWeight: 700, fontSize: 12 }}>Moy.</th>
+                          <th style={{ padding: '8px 10px', background: T.dark, color: '#fff', fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap' }}>Moy. /{classMaxGrade}</th>
                         )}
                       </tr>
                     </thead>
@@ -1372,6 +1516,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                         const noteRow = noteRows.find((r) => String(r.id) === sId);
                         const grades = noteColumns.map((c) => noteRow?.[c.accessorKey]).filter((g) => g != null && g !== '');
                         const avg = grades.length > 0 ? (grades.reduce((s, g) => s + Number(g), 0) / grades.length).toFixed(1) : null;
+                        const avgDisplay = avg != null ? scaleGrade(avg, classMaxGrade).toFixed(1) : null;
                         const name = student.studentName || `${student.firstName || ''} ${student.lastName || ''}`.trim();
                         return (
                           <tr key={sId}>
@@ -1385,13 +1530,13 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                               const g = noteRow?.[c.accessorKey];
                               return (
                                 <td key={c.accessorKey} style={{ padding: '7px 10px', textAlign: 'center', borderBottom: '1px solid var(--amc-border)', background: gradeBg(g) }}>
-                                  <span style={{ fontWeight: 700, fontSize: 13, color: gradeColor(g) }}>{g != null && g !== '' ? g : '—'}</span>
+                                  <span style={{ fontWeight: 700, fontSize: 13, color: gradeColor(g) }}>{g != null && g !== '' ? scaleGrade(g, c.maxGrade) : '—'}</span>
                                 </td>
                               );
                             })}
                             {noteColumns.length > 0 && (
                               <td style={{ padding: '7px 10px', textAlign: 'center', fontWeight: 800, fontSize: 13, borderBottom: '1px solid var(--amc-border)', background: gradeBg(avg), color: gradeColor(avg) }}>
-                                {avg ?? '—'}
+                                {avgDisplay ?? '—'}
                               </td>
                             )}
                           </tr>
@@ -1408,37 +1553,77 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
               )}
             </div>
 
-            {/* Add note form */}
+            {/* Saisie des notes : toute la classe d'un coup */}
             <div className="ep-sec" style={{ alignSelf: 'start' }}>
-              <SecHead>➕ Saisir une note</SecHead>
+              <SecHead>✏️ Saisir les notes</SecHead>
               <div className="ep-sec-body">
                 <div className="form-group">
-                  <label style={{ fontSize: 13, fontWeight: 700 }}>Élève</label>
-                  <select className="form-control" value={newNoteStudentId} onChange={(e) => setNewNoteStudentId(e.target.value)}>
-                    <option value="">— Sélectionner —</option>
-                    {classStudents.map((s) => (
-                      <option key={s.studentId || s.id} value={String(s.studentId || s.id)}>
-                        {s.studentName || `${s.firstName || ''} ${s.lastName || ''}`.trim()}
-                      </option>
+                  <label style={{ fontSize: 13, fontWeight: 700 }}>Évaluation</label>
+                  <select className="form-control" value={noteEntryKey} onChange={(e) => selectNoteEntry(e.target.value)} disabled={!selectedPeriod}>
+                    <option value="">➕ Nouvelle évaluation</option>
+                    {noteColumns.map((c) => (
+                      <option key={c.accessorKey} value={c.accessorKey}>Modifier : {c.header} (/{c.maxGrade})</option>
                     ))}
                   </select>
                 </div>
-                <div className="form-group">
-                  <label style={{ fontSize: 13, fontWeight: 700 }}>Intitulé de l'évaluation</label>
-                  <input className="form-control" value={newNoteDiscipline} onChange={(e) => setNewNoteDiscipline(e.target.value)} placeholder="Ex : Contrôle sourates" />
+                {!noteEntryKey && (
+                  <>
+                    {gradingConfig.subjects.length > 0 && (
+                      <div className="form-group">
+                        <label style={{ fontSize: 13, fontWeight: 700 }}>Matière</label>
+                        <select className="form-control" value={newNoteSubject} onChange={(e) => setNewNoteSubject(e.target.value)}>
+                          <option value="">— Sans matière (sur {classMaxGrade}) —</option>
+                          {gradingConfig.subjects.map((s) => (
+                            <option key={s.subject} value={s.subject}>{s.subject} (sur {s.maxGrade})</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    <div className="form-group">
+                      <label style={{ fontSize: 13, fontWeight: 700 }}>Intitulé de l'évaluation</label>
+                      <input className="form-control" value={newNoteDiscipline} onChange={(e) => setNewNoteDiscipline(e.target.value)} placeholder="Ex : Contrôle n°1" />
+                    </div>
+                  </>
+                )}
+                <div style={{ marginBottom: 10, padding: '8px 12px', background: T.light, borderRadius: 'var(--amc-border-radius)', fontSize: 12, color: 'var(--amc-text)' }}>
+                  Notes <strong>sur {noteEntryMax}</strong>. Laissez vide un élève non noté{noteEntryKey ? ' (vider une case efface la note)' : ''}.
                 </div>
-                <div className="form-group">
-                  <label style={{ fontSize: 13, fontWeight: 700 }}>Note /10</label>
-                  <input type="number" className="form-control" min={0} max={10} step="0.5" value={newNoteGrade} onChange={(e) => setNewNoteGrade(e.target.value)} placeholder="0 – 10" />
-                </div>
+                {classStudents.length === 0 ? (
+                  <EmptyState icon="👥" text="Aucun élève inscrit dans cette classe" />
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 }}>
+                    {classStudents.map((student) => {
+                      const sId = String(student.studentId || student.id);
+                      const name = student.studentName || `${student.firstName || ''} ${student.lastName || ''}`.trim();
+                      return (
+                        <label key={sId} style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0 }}>
+                          <span style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{name}</span>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            className="form-control"
+                            style={{ width: 80, textAlign: 'center' }}
+                            min={0}
+                            max={noteEntryMax}
+                            step="0.25"
+                            value={noteEntryGrades[sId] ?? ''}
+                            onChange={(e) => setNoteEntryGrades((prev) => ({ ...prev, [sId]: e.target.value }))}
+                            disabled={!selectedPeriod}
+                          />
+                          <span style={{ fontSize: 12, color: '#6B7280', width: 28 }}>/{noteEntryMax}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button
                     className="btn"
                     style={{ background: T.primary, color: '#fff' }}
-                    onClick={handleSavePeriodNote}
-                    disabled={saving || !selectedPeriod}
+                    onClick={handleSaveNotes}
+                    disabled={saving || !selectedPeriod || classStudents.length === 0}
                   >
-                    <FiCheck size={14} /> {saving ? 'Enregistrement…' : 'Valider'}
+                    <FiCheck size={14} /> {saving ? 'Enregistrement…' : 'Enregistrer les notes'}
                   </button>
                 </div>
               </div>
@@ -1677,7 +1862,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                 {bulletinAvg != null && bulletinMention && (
                   <div style={{ textAlign: 'right' }}>
                     <div style={{ fontSize: 12, color: '#6B7280' }}>Moyenne générale</div>
-                    <div style={{ fontWeight: 800, fontSize: 22, color: gradeColor(Number(bulletinAvg)) }}>{bulletinAvg}/10</div>
+                    <div style={{ fontWeight: 800, fontSize: 22, color: gradeColor(Number(bulletinAvg)) }}>{scaleGrade(bulletinAvg, classMaxGrade).toFixed(2)}/{classMaxGrade}</div>
                     <span className="ep-mention" style={{ background: bulletinMention.bg, color: bulletinMention.color }}>
                       {bulletinMention.text}
                     </span>
@@ -1704,7 +1889,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                         <tr key={i}>
                           <td style={{ fontWeight: 600 }}>{g.label}</td>
                           <td style={{ textAlign: 'center', fontWeight: 800, color: gradeColor(g2), background: gradeBg(g2) }}>
-                            {g2 != null ? `${g2}/10` : '—'}
+                            {g2 != null ? `${scaleGrade(g2, g.maxGrade)}/${g.maxGrade}` : '—'}
                           </td>
                           <td style={{ textAlign: 'center', color: '#6B7280', fontSize: 12 }}>—</td>
                         </tr>
@@ -1790,7 +1975,7 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
               <div style={{ maxHeight: 400, overflowY: 'auto' }}>
                 <table>
                   <thead>
-                    <tr><th>Date</th><th>Cours / séance</th><th>Export</th></tr>
+                    <tr><th>Date</th><th>Cours / séance</th><th>Actions</th></tr>
                   </thead>
                   <tbody>
                     {absenceHistoryRows.length === 0 ? (
@@ -1800,7 +1985,12 @@ export default function SuiviPedagogique({ initialClasses, hideClassPicker } = {
                         <tr key={l.id}>
                           <td>{fmtDate(l.date, { day: '2-digit', month: 'long', year: 'numeric' })}</td>
                           <td>{l.title}</td>
-                          <td><button className="btn btn-sm btn-primary" onClick={() => exportLessonPdf(l.id, l.title)}>PDF</button></td>
+                          <td style={{ whiteSpace: 'nowrap' }}>
+                            <button type="button" className="btn btn-sm btn-outline" style={{ marginRight: 6 }} onClick={() => openAttendanceForEdit(l.date)}>
+                              <FiEdit2 size={12} /> Modifier
+                            </button>
+                            <button type="button" className="btn btn-sm btn-primary" onClick={() => exportLessonPdf(l.id, l.title)}>PDF</button>
+                          </td>
                         </tr>
                       ))
                     )}

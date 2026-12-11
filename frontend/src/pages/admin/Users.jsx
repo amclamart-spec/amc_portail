@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import api from '../../api/axios';
 import toast from 'react-hot-toast';
-import { FiCheck, FiX, FiFilter, FiKey, FiCopy, FiCheckCircle, FiXCircle, FiUnlock, FiPlus, FiEdit2, FiUserX, FiUserCheck } from 'react-icons/fi';
+import { FiCheck, FiX, FiFilter, FiKey, FiCopy, FiCheckCircle, FiXCircle, FiUnlock, FiPlus, FiEdit2, FiUserX, FiUserCheck, FiGitMerge } from 'react-icons/fi';
+import { useAuth } from '../../context/AuthContext';
+import MergeAccountsModal from '../../components/MergeAccountsModal';
 import { ROLE_LABEL } from '../../utils/roles';
 
 function GeneratedPasswordModal({ user, endpoint, onClose }) {
@@ -76,6 +78,10 @@ export default function AdminUsers() {
   const [searchName, setSearchName] = useState('');
   const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0 });
   const [resetModalUser, setResetModalUser] = useState(null);
+  const [mergeModalUser, setMergeModalUser] = useState(null);
+  const { user: currentUser } = useAuth();
+  // Fusion de comptes : irréversible et transverse aux pôles, réservée aux administrateurs.
+  const canMergeAccounts = (currentUser?.roles || [currentUser?.role]).some((r) => r === 'ADMIN' || r === 'SUPER_ADMIN');
   const [availableRoles, setAvailableRoles] = useState(['FAMILLE', 'PROFESSEUR', 'TRESORIER']);
   const [poleScoped, setPoleScoped] = useState(false);
 
@@ -220,6 +226,14 @@ export default function AdminUsers() {
       {resetModalUser && (
         <GeneratedPasswordModal user={resetModalUser} endpoint={`/admin/users/${resetModalUser.id}/reset-password`} onClose={() => setResetModalUser(null)} />
       )}
+      {mergeModalUser && (
+        <MergeAccountsModal
+          user={mergeModalUser}
+          apiBase="/admin"
+          onClose={() => setMergeModalUser(null)}
+          onMerged={() => { setMergeModalUser(null); fetchUsers(); }}
+        />
+      )}
 
       <div className="flex-between mb-2">
         <h2 style={{ color: 'var(--amc-primary)' }}>Gestion des utilisateurs</h2>
@@ -363,6 +377,11 @@ export default function AdminUsers() {
                         <button className="btn btn-outline btn-sm" onClick={() => setResetModalUser(u)} title="Générer un mot de passe">
                           <FiKey /> MDP
                         </button>
+                        {canMergeAccounts && u.role === 'FAMILLE' && (
+                          <button className="btn btn-outline btn-sm" onClick={() => setMergeModalUser(u)} title="Fusionner avec un autre compte Famille">
+                            <FiGitMerge /> Fusionner
+                          </button>
+                        )}
                         <button
                           className="btn btn-outline btn-sm"
                           onClick={() => handleToggleActive(u)}
