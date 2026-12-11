@@ -9,8 +9,10 @@ const {
   upsertEvaluation,
   fetchPeriodNotes,
   upsertPeriodNote,
+  upsertPeriodNotes,
 } = require('../services/evaluationService');
 const { computeModuleStats } = require('../services/statsService');
+const { getClassGradingConfig, fromStoredGrade } = require('../services/gradingScaleService');
 
 async function getEvaluations(req, res) {
   try {
@@ -164,7 +166,7 @@ async function getPeriodNotes(req, res) {
 
 async function postPeriodNote(req, res) {
   try {
-    const { classId, period, studentId, discipline, grade } = req.body;
+    const { classId, period, studentId, discipline, subject, grade } = req.body;
     if (!classId || !period || !studentId || !discipline || grade === undefined) {
       return res.status(400).json({ error: 'classId, period, studentId, discipline et grade sont requis' });
     }
@@ -175,13 +177,43 @@ async function postPeriodNote(req, res) {
       period,
       studentId,
       discipline,
+      subject,
       grade: Number(grade),
     });
 
     return res.json({ note });
   } catch (error) {
     console.error('Erreur postPeriodNote:', error);
-    return res.status(500).json({ error: error.message || 'Erreur serveur' });
+    return res.status(error.statusCode || 500).json({ error: error.message || 'Erreur serveur' });
+  }
+}
+
+// POST /api/evaluations/notes — notes d'une évaluation pour toute la classe :
+// body { classId, period, discipline, subject?, grades: [{ studentId, grade|null }] }
+async function postPeriodNotes(req, res) {
+  try {
+    const { classId, period, discipline, subject, grades } = req.body || {};
+    if (!classId || !period || !discipline || !Array.isArray(grades)) {
+      return res.status(400).json({ error: 'classId, period, discipline et grades sont requis' });
+    }
+    const result = await upsertPeriodNotes({ teacherUserId: req.user.id, classId, period, discipline, subject, grades });
+    return res.json(result);
+  } catch (error) {
+    console.error('Erreur postPeriodNotes:', error);
+    return res.status(error.statusCode || 500).json({ error: error.message || 'Erreur serveur' });
+  }
+}
+
+// GET /api/evaluations/grading-config?classId= — barème des notes de la classe et
+// matières paramétrées par l'administration (formulaire de saisie des notes).
+async function getGradingConfig(req, res) {
+  try {
+    const { classId } = req.query;
+    if (!classId) return res.status(400).json({ error: 'classId est requis' });
+    return res.json(await getClassGradingConfig(classId));
+  } catch (error) {
+    console.error('Erreur getGradingConfig:', error);
+    return res.status(error.statusCode || 500).json({ error: error.message || 'Erreur serveur' });
   }
 }
 
@@ -258,7 +290,11 @@ async function generateBulletinPDF(req, res) {
       discipline: lesson.label || `Évaluation ${i + 1}`,
       date: lesson.date,
       grade: studentRow.notes[i] ?? null,
+      maxGrade: lesson.maxGrade || 10,
     }));
+    // Notes stockées sur 10 : affichées dans le barème de chaque évaluation, et la
+    // moyenne dans le barème de la classe (paramétrage des notes).
+    const classMaxGrade = data.maxGrade || 10;
 
     const validGrades = rows.filter((r) => r.grade != null && r.grade !== '');
     const avg = validGrades.length > 0
@@ -339,7 +375,7 @@ async function generateBulletinPDF(req, res) {
     doc.fillColor('#0F172A').fontSize(9).font('Helvetica-Bold');
     doc.text('Évaluation', tX + 5, curY + 5, { width: colDisciplW - 10 });
     doc.text('Date', tX + colDisciplW + 5, curY + 5, { width: colDateW - 10 });
-    doc.text('Note /10', tX + colDisciplW + colDateW + 5, curY + 5, { width: colNoteW - 10, align: 'right' });
+    doc.text('Note', tX + colDisciplW + colDateW + 5, curY + 5, { width: colNoteW - 10, align: 'right' });
     doc.text('Mention', tX + colDisciplW + colDateW + colNoteW + 5, curY + 5, { width: colMentionW - 10 });
     curY += rowH;
 
@@ -353,7 +389,7 @@ async function generateBulletinPDF(req, res) {
       doc.text(row.discipline, tX + 5, curY + 5, { width: colDisciplW - 10 });
       doc.text(row.date ? fmtDate(row.date).slice(0, 10) : '—', tX + colDisciplW + 5, curY + 5, { width: colDateW - 10 });
       const g = row.grade != null ? Number(row.grade) : null;
-      const noteStr = g != null ? `${g.toFixed(2)}` : '—';
+      const noteStr = g != null ? `${fromStoredGrade(g, row.maxGrade)}/${row.maxGrade}` : '—';
       doc.fillColor(g != null ? gradeColor(g) : '#6B7280').font('Helvetica-Bold');
       doc.text(noteStr, tX + colDisciplW + colDateW + 5, curY + 5, { width: colNoteW - 10, align: 'right' });
       doc.fillColor('#374151').font('Helvetica');
@@ -374,7 +410,7 @@ async function generateBulletinPDF(req, res) {
     const avgBoxX = doc.page.width - 40 - avgBoxW;
     doc.rect(avgBoxX, curY, avgBoxW, 32).fillAndStroke('#F0F9FF', '#BAE6FD');
     doc.fillColor('#0F172A').fontSize(10).font('Helvetica-Bold').text('Moyenne générale :', avgBoxX + 10, curY + 8, { width: 120 });
-    const avgStr = avg != null ? `${avg.toFixed(2)}/10` : '—';
+    const avgStr = avg != null ? `${fromStoredGrade(avg, classMaxGrade).toFixed(2)}/${classMaxGrade}` : '—';
     const avgColor = avg != null ? gradeColor(avg) : '#6B7280';
     doc.fillColor(avgColor).fontSize(14).font('Helvetica-Bold').text(avgStr, avgBoxX + 130, curY + 5, { width: 70, align: 'right' });
     if (avg != null && mention(avg)) {
@@ -438,5 +474,7 @@ module.exports = {
   getLessons,
   getPeriodNotes,
   postPeriodNote,
+  getGradingConfig,
+  postPeriodNotes,
   generateBulletinPDF,
 };

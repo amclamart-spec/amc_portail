@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const multer = require('multer');
-const { authenticate, authorizePermission, authorizeAnyPermission } = require('../middleware/auth');
+const { authenticate, authorize, authorizePermission, authorizeAnyPermission } = require('../middleware/auth');
 const { PERMISSIONS } = require('../config/permissions');
 const {
   getPendingUsers,
@@ -130,12 +130,22 @@ const upload = multer({
   },
 });
 
+const {
+  getGradingScales, postGradingScale, putGradingScale, deleteGradingScale,
+} = require('../controllers/adminGradingController');
+const { getAccountMergePreview, mergeAccounts } = require('../controllers/superAdminController');
 const router = Router();
 router.use(authenticate);
 
 router.get('/stats', authorizePermission(PERMISSIONS.FINANCE_VIEW), getStats);
 router.get('/stats/communes', authorizePermission(PERMISSIONS.ENROLLMENTS_MANAGE), getEnrollmentsByCommune);
 
+// Fusion de deux comptes Famille (même traitement que l'espace Super Admin). Action
+// irréversible et transverse aux pôles : réservée aux administrateurs, pas aux
+// responsables de pôle qui ont pourtant USERS_MANAGE. Déclarées avant /users/:id.
+const canMergeAccounts = [authorize('ADMIN', 'SUPER_ADMIN'), authorizePermission(PERMISSIONS.USERS_MANAGE)];
+router.get('/users/merge-preview', ...canMergeAccounts, getAccountMergePreview);
+router.post('/users/merge', ...canMergeAccounts, mergeAccounts);
 router.get('/users', authorizePermission(PERMISSIONS.USERS_MANAGE), getAllUsers);
 router.post('/users', authorizePermission(PERMISSIONS.USERS_MANAGE), createUser);
 router.put('/users/:id', authorizePermission(PERMISSIONS.USERS_MANAGE), updateUserDetails);
@@ -185,6 +195,12 @@ router.delete('/niveaux/fictifs', authorizePermission(PERMISSIONS.CLASSES_MANAGE
 
 // Alias historique
 router.post('/levels', authorizePermission(PERMISSIONS.CLASSES_MANAGE), createLevel);
+
+// Barème des notes (sur 10 / sur 20) par pôle, niveau, classe et matière
+router.get('/grading-scales', authorizePermission(PERMISSIONS.CLASSES_MANAGE), getGradingScales);
+router.post('/grading-scales', authorizePermission(PERMISSIONS.CLASSES_MANAGE), postGradingScale);
+router.put('/grading-scales/:id', authorizePermission(PERMISSIONS.CLASSES_MANAGE), putGradingScale);
+router.delete('/grading-scales/:id', authorizePermission(PERMISSIONS.CLASSES_MANAGE), deleteGradingScale);
 
 // Salles
 router.get('/salles', authorizePermission(PERMISSIONS.CLASSES_MANAGE), getRooms);

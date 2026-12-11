@@ -11,7 +11,7 @@ const { sendFileBuffer } = require('../utils/fileDownload');
 
 async function postHomeworkMessage(req, res) {
   try {
-    const { classId, date, message, attachmentFilename, attachmentBase64 } = req.body;
+    const { classId, date, message, attachmentFilename, attachmentMimeType, attachmentBase64 } = req.body;
     if (!classId || !date || !message) {
       return res.status(400).json({ error: 'classId, date et message sont requis' });
     }
@@ -22,6 +22,7 @@ async function postHomeworkMessage(req, res) {
       date,
       message,
       attachmentFilename,
+      attachmentMimeType,
       attachmentBase64,
     });
 

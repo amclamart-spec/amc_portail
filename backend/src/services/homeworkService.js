@@ -2,11 +2,12 @@ const { PrismaClient } = require('@prisma/client');
 const fs = require('fs');
 const path = require('path');
 const { classAccessWhere } = require('../utils/classAccessUtils');
-const { mimeTypeFromFileName } = require('../utils/fileDownload');
+const { mimeTypeFromFileName, resolveUploadedFile } = require('../utils/fileDownload');
 
 const prisma = new PrismaClient();
 
-const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+// Un PDF scanné dépasse souvent 5 Mo.
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 // Tous les champs d'un devoir sauf le contenu binaire de la pièce jointe, qui n'est
 // chargé que par la route de téléchargement.
@@ -43,7 +44,7 @@ async function getTeacherProfile(userId) {
   return prisma.teacher.findUnique({ where: { userId } });
 }
 
-async function saveHomeworkMessage({ teacherUserId, classId, date, message, attachmentFilename, attachmentBase64 }) {
+async function saveHomeworkMessage({ teacherUserId, classId, date, message, attachmentFilename, attachmentMimeType, attachmentBase64 }) {
   const teacherProfile = await getTeacherProfile(teacherUserId);
   if (!teacherProfile) throw new Error('Profil professeur introuvable');
 
@@ -54,14 +55,14 @@ async function saveHomeworkMessage({ teacherUserId, classId, date, message, atta
   // Sans nouveau fichier, la pièce jointe existante (s'il y en a une) est conservée.
   let attachmentData = {};
   if (attachmentBase64 && attachmentFilename) {
-    const fileName = String(attachmentFilename).trim().slice(0, 200);
+    const { fileName, mimeType } = resolveUploadedFile(attachmentFilename, attachmentMimeType);
     const buffer = Buffer.from(attachmentBase64, 'base64');
     if (buffer.length > MAX_ATTACHMENT_BYTES) {
-      throw httpError(400, 'La pièce jointe ne doit pas dépasser 5 Mo');
+      throw httpError(400, 'La pièce jointe ne doit pas dépasser 10 Mo');
     }
     attachmentData = {
       attachmentFilename: fileName,
-      attachmentMimeType: mimeTypeFromFileName(fileName),
+      attachmentMimeType: mimeType,
       attachmentData: buffer,
       attachmentUrl: null,
     };

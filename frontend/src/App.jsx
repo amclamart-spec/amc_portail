@@ -21,6 +21,7 @@ import AdminSettings from './pages/admin/Settings';
 import AdminRooms from './pages/admin/Rooms';
 import AdminTimeslots from './pages/admin/Timeslots';
 import AdminLevels from './pages/admin/Levels';
+import AdminGradingScales from './pages/admin/GradingScales';
 import AdminClasses from './pages/admin/Classes';
 import AdminSuiviPedagogique from './pages/admin/SuiviPedagogique';
 import AdminClassDetails from './pages/admin/ClassDetails';
@@ -122,6 +123,7 @@ function App() {
       <Route path="/admin/salles" element={<PrivateRoute roles={ADMIN_ROLES}><Layout><AdminRooms /></Layout></PrivateRoute>} />
       <Route path="/admin/creneaux" element={<PrivateRoute roles={ADMIN_ROLES}><Layout><AdminTimeslots /></Layout></PrivateRoute>} />
       <Route path="/admin/niveaux" element={<PrivateRoute roles={ADMIN_ROLES}><Layout><AdminLevels /></Layout></PrivateRoute>} />
+      <Route path="/admin/parametrage-notes" element={<PrivateRoute roles={ADMIN_ROLES}><Layout><AdminGradingScales /></Layout></PrivateRoute>} />
       <Route path="/admin/classes" element={<PrivateRoute roles={ADMIN_ROLES}><Layout><AdminClasses /></Layout></PrivateRoute>} />
       <Route path="/admin/classes/:id" element={<PrivateRoute roles={ADMIN_ROLES}><Layout><AdminClassDetails /></Layout></PrivateRoute>} />
       <Route path="/admin/suivi-pedagogique" element={<PrivateRoute roles={['ADMIN']}><Layout><AdminSuiviPedagogique /></Layout></PrivateRoute>} />

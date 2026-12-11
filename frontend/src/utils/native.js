@@ -38,7 +38,9 @@ function saveBlobInBrowser(blob, fileName) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.URL.revokeObjectURL(objectUrl);
+  // Révoquer l'URL tout de suite annule le téléchargement sur Safari (iPhone, Mac) et
+  // certains navigateurs Android, qui lisent le fichier après le clic.
+  setTimeout(() => window.URL.revokeObjectURL(objectUrl), 60000);
 }
 
 // Enregistre un fichier reçu de l'API (Blob). Navigateur : téléchargement classique.
